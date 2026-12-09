@@ -44,4 +44,6 @@ The command writes `artifacts/lahore-history.json` with one row per expected UTC
 
 Treat the sample as historical data for exploratory analysis. Check provider availability times before using any field as an issue-time forecast input. [Lahore historical coverage report](docs/lahore-historical-coverage.md)
 
+For multi-season diagnostics, station comparisons, and reusable figures, install `.[dev,analysis]` and run `python -m atmosiq.audit` with saved backfill snapshots. The [Lahore data audit](docs/lahore-data-audit.md) documents the input files, commands, and eligibility decisions.
+
 See the [requirements](docs/requirements.md) and [project progress tracker](docs/project-progress.md) for implementation status, provider coverage, and the next milestone.
