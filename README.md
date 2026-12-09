@@ -46,4 +46,6 @@ Treat the sample as historical data for exploratory analysis. Check provider ava
 
 For multi-season diagnostics, station comparisons, and reusable figures, install `.[dev,analysis]` and run `python -m atmosiq.audit` with saved backfill snapshots. The [Lahore data audit](docs/lahore-data-audit.md) documents the input files, commands, and eligibility decisions.
 
+For the complete December 2024–November 2026 period, the [full historical assessment](docs/lahore-full-history.md) documents request logging, cache-only replay, the dataset manifest, and the calendar-based audit command.
+
 See the [requirements](docs/requirements.md) and [project progress tracker](docs/project-progress.md) for implementation status, provider coverage, and the next milestone.

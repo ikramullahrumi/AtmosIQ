@@ -168,9 +168,9 @@ def _rows(snapshot: dict) -> tuple[UtcWindow, dict]:
     return span, rows
 
 
-def profile(snapshot: dict) -> dict:
+def profile(snapshot: dict, *, hours: Iterable[datetime] | None = None) -> dict:
     span, rows = _rows(snapshot)
-    expected = list(span.hours())
+    expected = list(span.hours() if hours is None else hours)
     by_field = {}
     metrics = {}
     for field, (unit, low, high) in FIELDS.items():
@@ -197,6 +197,8 @@ def profile(snapshot: dict) -> dict:
         by_field[field] = series
         metrics[field] = _distribution(series, len(expected), missing, invalid)
         metrics[field]["unit"] = unit
+        if field in ("rain", "precipitation"):
+            metrics[field]["total"] = sum(series.values()) if series else None
 
     speed = by_field["wind_speed_10m"]
     bearing = by_field["wind_direction_10m"]

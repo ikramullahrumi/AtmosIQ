@@ -2,8 +2,10 @@
 
 import argparse
 import json
+import logging
 import os
 import sys
+from contextlib import contextmanager
 from datetime import date
 from math import isfinite
 from pathlib import Path
@@ -13,6 +15,30 @@ from atmosiq.ingestion.backfill import collect_history
 from atmosiq.ingestion.hourly import UtcWindow
 from atmosiq.ingestion.providers.open_meteo import fetch_archive, normalize_archive
 from atmosiq.ingestion.storage import write_snapshot
+
+
+@contextmanager
+def _record_backfill(path: Path | None, window: UtcWindow):
+    if path is None:
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger("atmosiq.ingestion")
+    level = logger.level
+    handler = logging.FileHandler(path, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(created).6f\t%(message)s"))
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.info("start\t%s\t%s", window.start_date, window.end_date)
+    completed = False
+    try:
+        yield
+        completed = True
+    finally:
+        logger.info("complete" if completed else "interrupted")
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+        handler.close()
 
 
 def _http_timeout() -> float:
@@ -36,6 +62,7 @@ def main(argv: list[str] | None = None) -> int:
     backfill = commands.add_parser("backfill", help="align historical weather, UV, and US AQI")
     backfill.add_argument("--checkpoint-dir", type=Path, default=Path("artifacts/backfill-cache"))
     backfill.add_argument("--cache-only", action="store_true", help="replay without network access")
+    backfill.add_argument("--request-log", type=Path, help="append acquisition timing and requests")
     for command in (ingest, backfill):
         command.add_argument(
             "--start", type=date.fromisoformat, required=True, help="first UTC date"
@@ -50,13 +77,19 @@ def main(argv: list[str] | None = None) -> int:
             output = args.output or Path("artifacts/lahore-history.json")
             if output.resolve().is_relative_to(args.checkpoint_dir.resolve()):
                 raise ValueError("output path must be outside the checkpoint directory")
-            dataset = collect_history(
-                window,
-                args.checkpoint_dir,
-                timeout=DEFAULT_TIMEOUT_SECONDS if args.cache_only else _http_timeout(),
-                cache_only=args.cache_only,
-            )
-            write_snapshot(output, dataset)
+            if args.request_log and (
+                args.request_log.resolve() == output.resolve()
+                or args.request_log.resolve().is_relative_to(args.checkpoint_dir.resolve())
+            ):
+                raise ValueError("request log must be separate from the output and checkpoints")
+            with _record_backfill(args.request_log, window):
+                dataset = collect_history(
+                    window,
+                    args.checkpoint_dir,
+                    timeout=DEFAULT_TIMEOUT_SECONDS if args.cache_only else _http_timeout(),
+                    cache_only=args.cache_only,
+                )
+                write_snapshot(output, dataset)
             coverage = dataset["coverage"]["alignment"]
             print(
                 f"Wrote {len(dataset['records'])} hourly records to {output} "
