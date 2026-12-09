@@ -1,7 +1,7 @@
 # AtmosIQ
 AtmosIQ — An agentic weather and air quality intelligence system featuring 24-hour multi-metric forecasting, explainable ML, LangGraph agents, automated MLOps, drift detection, intelligent alerts, and an interactive dashboard. Built for 10Pearls SHINE Cohort 10.
 
-The first application command ingests hourly Lahore weather from Open-Meteo's ERA5 archive or a local fixture and writes a validated JSON snapshot. The archive supplies gridded reanalysis for temperature, humidity, precipitation amount, wind speed, and wind direction. [Open-Meteo Historical Weather API](https://open-meteo.com/en/docs/historical-weather-api)
+AtmosIQ ingests hourly Lahore weather and builds historical datasets that align ERA5 weather, archived GFS UV, and modeled CAMS US AQI. Both commands write validated JSON snapshots. [Lahore historical coverage report](docs/lahore-historical-coverage.md)
 
 ## Install and test
 
@@ -27,5 +27,21 @@ The synthetic fixture produces 24 hourly records in `artifacts/lahore-weather.js
 The snapshot includes records, units, source and grid provenance, and a quality summary. Identical duplicate timestamps collapse to one row. Missing hours are listed separately from records with null fields. An invalid response or conflicting duplicate fails without replacing an earlier snapshot. A successful replay replaces the destination with a single snapshot for the requested window.
 
 Use `--output` to write a different snapshot or set `ATMOSIQ_OUTPUT` as the default path. Set `ATMOSIQ_HTTP_TIMEOUT_SECONDS` to change the live request timeout. The settings in `.env.example` can be exported in your shell. The command reads the process environment.
+
+## Backfill weather, UV, and AQI
+
+```powershell
+\.venv\Scripts\python.exe -m atmosiq.cli backfill --start 2025-01-01 --end 2025-01-30
+```
+
+The command writes `artifacts/lahore-history.json` with one row per expected UTC hour and an embedded `coverage` report. It checkpoints each validated source response in `artifacts/backfill-cache` in windows of up to seven days. After an interruption, rerun the same dates and checkpoint directory to download the remaining responses. Use `--checkpoint-dir` to choose a different cache, including for a fresh provider download.
+
+```powershell
+\.venv\Scripts\python.exe -m atmosiq.cli backfill --start 2025-01-01 --end 2025-01-30 --cache-only --output artifacts/lahore-history-replay.json
+```
+
+`--cache-only` replays the same checkpoints without network access. The backfill retries transient connection failures and eligible HTTP errors up to twice, subject to the provider's retry delay. A failed run preserves the last successful output. The coverage report counts missing timestamps separately from fields returned as `null`. Zero weather, UV, and rain-event values are retained. Rain events use a provisional threshold of at least 0.1 mm of liquid rain in the preceding hour.
+
+Treat the sample as historical data for exploratory analysis. Check provider availability times before using any field as an issue-time forecast input. [Lahore historical coverage report](docs/lahore-historical-coverage.md)
 
 See the [requirements](docs/requirements.md) and [project progress tracker](docs/project-progress.md) for implementation status, provider coverage, and the next milestone.
