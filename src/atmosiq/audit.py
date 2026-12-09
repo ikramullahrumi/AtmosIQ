@@ -7,6 +7,7 @@ from math import ceil, radians
 from pathlib import Path
 
 from atmosiq.analysis import FIELDS, LAGS, available_at_issue, compare_pm25, profile, timestamp
+from atmosiq.history import assess_period, check_aqi_components, manifest
 from atmosiq.ingestion.backfill import CHUNK_DAYS
 from atmosiq.ingestion.hourly import UtcWindow
 from atmosiq.ingestion.providers.historical_sources import HISTORICAL_SOURCES
@@ -185,11 +186,88 @@ def _figures(report: dict, output: Path) -> None:
         ax.legend()
         save(fig, "station-pm25")
 
+    if "history" in report:
+        months = report["history"]["months"]
+        positions = range(len(months))
+        ticks = list(positions)[::3]
+        tick_labels = [list(months)[index] for index in ticks]
+        fig, axes = plt.subplots(2, 2, figsize=(12, 7), layout="constrained")
+        for ax, field, metric in zip(
+            axes.flat,
+            ("temperature_2m", "us_aqi", "uv_index", "rain"),
+            ("median", "median", "maximum", "total"),
+            strict=True,
+        ):
+            ax.plot(
+                positions,
+                [
+                    item["fields"][field].get(metric) if item["complete_calendar_month"] else None
+                    for item in months.values()
+                ],
+                "o-",
+                label=metric,
+                markersize=3,
+            )
+            if field in ("temperature_2m", "us_aqi"):
+                ax.plot(
+                    positions,
+                    [
+                        item["fields"][field].get("maximum")
+                        if item["complete_calendar_month"]
+                        else None
+                        for item in months.values()
+                    ],
+                    ".--",
+                    label="maximum",
+                )
+            if field == "us_aqi":
+                ax.axhline(500, color="0.5", linestyle=":", label="500")
+            ax.set(
+                title=LABELS[field], ylabel=FIELDS[field][0], xticks=ticks, xticklabels=tick_labels
+            )
+            ax.tick_params(axis="x", rotation=25)
+            ax.grid(alpha=0.25)
+            ax.legend()
+        fig.suptitle("Complete Lahore calendar months (Asia/Karachi)")
+        save(fig, "monthly-history")
+
+        missing = [
+            [
+                100
+                * (period["expected_hours"] - period["fields"][field]["usable"])
+                / period["expected_hours"]
+                for period in months.values()
+            ]
+            for field in FIELDS
+        ]
+        fig, ax = plt.subplots(figsize=(11, 4), layout="constrained")
+        heatmap = ax.imshow(missing, aspect="auto", vmin=0, vmax=100, cmap="magma")
+        fig.colorbar(heatmap, ax=ax, label="Unavailable or invalid hours (%)")
+        ax.set(
+            title="Monthly data quality (Asia/Karachi)",
+            xticks=ticks,
+            xticklabels=tick_labels,
+            yticks=range(len(FIELDS)),
+            yticklabels=[LABELS[field] for field in FIELDS],
+        )
+        ax.tick_params(axis="x", rotation=25)
+        if not any(any(row) for row in missing):
+            ax.text(
+                0.5,
+                0.5,
+                "100% of in-scope hours usable",
+                transform=ax.transAxes,
+                color="white",
+                ha="center",
+                va="center",
+            )
+        save(fig, "monthly-data-quality")
+
 
 def _markdown(report: dict) -> str:
     samples = report["samples"]
     lines = [
-        "# Lahore seasonal audit",
+        "# Lahore full historical audit" if "history" in report else "# Lahore seasonal audit",
         "",
         "## Coverage",
         "",
@@ -258,6 +336,61 @@ def _markdown(report: dict) -> str:
             count = probe.get("nonnull", {}).get("time", 0)
             timing = ", ".join(probe.get("timing_keys", [])) or "None returned"
             lines.append(f"| {probe['name']} | {times} | {count} | {timing} |")
+    if "history" in report:
+        details = report["history"]
+        data = report["manifest"]
+        full = samples["full period"]
+        lines += [
+            "",
+            "## Historical dataset",
+            "",
+            f"{data['dataset_rows']:,} rows, {data['dataset_bytes']:,} bytes, "
+            f"{data['request_attempts']} request attempts, and {data['elapsed_seconds']:.2f} "
+            "seconds of logged acquisition time.",
+            "",
+            f"SHA-256 `{data['dataset_sha256']}`.",
+            "",
+            "| Field | Usable hours | Missing | Invalid | Longest gap (hours) |",
+            "|---|---:|---:|---:|---:|",
+        ]
+        for field, values in full["fields"].items():
+            gap = details["longest_field_gaps"][field]["hours"]
+            lines.append(
+                f"| {LABELS[field]} | {values['usable']:,} | {values['missing']:,} | "
+                f"{len(values['invalid']):,} | {gap:,} |"
+            )
+        lines += [
+            "",
+            "## Lahore seasonal periods",
+            "",
+            "| Season | Hours | Median °C | Median US AQI | Liquid rain (mm) | Wet hours |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+        for label, period in details["seasons"].items():
+            values = period["fields"]
+            rain = period["rain_events"]["thresholds_mm"][">=0.1"]["events"]
+            lines.append(
+                f"| {label} | {period['expected_hours']:,} | "
+                f"{_show(values['temperature_2m'].get('median'))} | "
+                f"{_show(values['us_aqi'].get('median'))} | "
+                f"{_show(values['rain']['total'])} | {rain} |"
+            )
+        extremes = details["aqi_above_500"]
+        lines += [
+            "",
+            "## Modeled AQI above 500",
+            "",
+            f"{extremes['hours']} hours across {len(extremes['episodes'])} episodes. "
+            "The dataset preserves the original AQI values. The JSON report lists all "
+            "episodes and any matching component evidence.",
+        ]
+        if "component_checks" in extremes:
+            checks = extremes["component_checks"]
+            verified = sum(check["verified_component_maximum"] for check in checks)
+            lines.append(
+                f"The targeted request verified the same-grid pollutant maximum in "
+                f"{verified} of {len(checks)} checked hours."
+            )
     lines += [
         "",
         "## Timing and findings",
@@ -280,7 +413,13 @@ def _show(value) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sample", action="append", required=True, metavar="LABEL=PATH")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--sample", action="append", metavar="LABEL=PATH")
+    mode.add_argument("--history", type=Path, help="audit a complete historical snapshot")
+    parser.add_argument("--checkpoints", type=Path)
+    parser.add_argument("--request-log", type=Path)
+    parser.add_argument("--evidence", type=Path, help="local AQI and issue-time investigation JSON")
+    parser.add_argument("--aqi-components", type=Path, help="local CAMS AQI component response")
     parser.add_argument("--output", type=Path, default=Path("artifacts/lahore-eda"))
     parser.add_argument("--probes", type=Path)
     parser.add_argument("--acquisition-log", type=Path)
@@ -289,12 +428,30 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     samples = {}
-    for item in args.sample:
+    for item in args.sample or []:
         label, separator, path = item.partition("=")
         if not separator or not label or not path or label in samples:
             parser.error("each --sample must have a unique LABEL=PATH")
         samples[label] = profile(_read(Path(path)))
-    report = {"samples": samples, "eligibility": _eligibility(samples)}
+    report = {"samples": samples}
+    if args.history:
+        if not args.checkpoints or not args.request_log:
+            parser.error("--history requires --checkpoints and --request-log")
+        dataset = _read(args.history)
+        samples["full period"] = profile(dataset)
+        report["history"] = assess_period(dataset)
+        if args.aqi_components:
+            report["history"]["aqi_above_500"]["component_checks"] = check_aqi_components(
+                dataset, _read(args.aqi_components)
+            )
+        report["manifest"] = manifest(args.history, dataset, args.checkpoints, args.request_log)
+    report["eligibility"] = _eligibility(samples)
+    if args.history:
+        for field, decision in report["eligibility"]["fields"].items():
+            decision["historical_source"] = dataset["field_sources"][field]
+            decision["input_status"] = "unresolved" if field == "uv_index" else "retrospective_only"
+    if args.evidence:
+        report["evidence"] = _read(args.evidence)
     if args.probes:
         report["probes"] = _read(args.probes)
     if args.acquisition_log:
@@ -313,6 +470,8 @@ def main(argv: list[str] | None = None) -> int:
             _read(args.station_dir / "cams-pm25.json"),
         )
     write_snapshot(args.output / "report.json", report)
+    if args.history:
+        write_snapshot(args.output / "manifest.json", report["manifest"])
     (args.output / "report.md").write_text(_markdown(report), encoding="utf-8")
     _figures(report, args.output)
     print(f"Wrote the audit report and figures to {args.output}")

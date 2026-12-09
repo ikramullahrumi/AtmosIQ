@@ -1,6 +1,7 @@
 """Shared Open-Meteo hourly transport and normalization for Lahore."""
 
 import json
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http.client import IncompleteRead
@@ -15,6 +16,7 @@ from atmosiq.ingestion.hourly import UtcWindow, utc_key
 
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 MODEL = "era5"
+logger = logging.getLogger(__name__)
 FIELDS = {
     "temperature_2m": ("°C", None, None),
     "relative_humidity_2m": ("%", 0, 100),
@@ -78,6 +80,7 @@ def fetch_hourly(
     for attempt in range(retries + 1):
         delay = 2**attempt
         try:
+            logger.info("request\t%s", url)
             with urlopen(url, timeout=timeout) as response:
                 return json.load(response)
         except HTTPError as error:

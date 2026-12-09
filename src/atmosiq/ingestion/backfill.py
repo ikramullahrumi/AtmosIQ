@@ -3,7 +3,7 @@
 import json
 from collections import Counter
 from collections.abc import Iterator
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from atmosiq.ingestion.hourly import UtcWindow, utc_key
@@ -20,7 +20,7 @@ CHUNK_DAYS = 7
 RAIN_EVENT_MM = 0.1
 
 
-def _chunks(window: UtcWindow) -> Iterator[UtcWindow]:
+def chunk_windows(window: UtcWindow) -> Iterator[UtcWindow]:
     last = window.end_date.toordinal()
     for start in range(window.start_date.toordinal(), last + 1, CHUNK_DAYS):
         end = min(start + CHUNK_DAYS - 1, last)
@@ -39,8 +39,11 @@ def _load_chunk(
         if cache_only:
             raise ValueError(f"missing checkpoint {path}") from None
         payload = fetch_hourly(source, window, timeout, retries=2)
+        retrieved_at = datetime.now(UTC).isoformat()
         batch = normalize_hourly(payload, window, source, input_mode="historical_backfill")
-        write_snapshot(path, {"request_url": url, "payload": payload})
+        write_snapshot(
+            path, {"request_url": url, "retrieved_at_utc": retrieved_at, "payload": payload}
+        )
         return batch
     except ValueError as error:
         raise ValueError(f"cannot read checkpoint {path}: {error}") from error
@@ -59,9 +62,7 @@ def collect_history(
         for source in HISTORICAL_SOURCES
         for field, (unit, _, _) in source.fields.items()
     }
-    field_sources = {
-        field: source.name for source in HISTORICAL_SOURCES for field in source.fields
-    }
+    field_sources = {field: source.name for source in HISTORICAL_SOURCES for field in source.fields}
     units["rain_event"] = "binary"
     field_sources["rain_event"] = WEATHER.name
     rows = {hour: dict.fromkeys(units) for hour in hours}
@@ -74,7 +75,7 @@ def collect_history(
         received_hours = set()
         received_rows = duplicates = 0
         source_windows = []
-        for chunk in _chunks(window):
+        for chunk in chunk_windows(window):
             try:
                 batch = _load_chunk(source, chunk, checkpoints, timeout, cache_only)
             except (OSError, ValueError) as error:
@@ -90,11 +91,13 @@ def collect_history(
             quality = batch["quality"]
             received_rows += quality["received_rows"]
             duplicates += quality["duplicate_rows"]
-            source_windows.append({
-                **batch["window_utc"],
-                **batch["provenance"],
-                "issue_time_utc": None,
-            })
+            source_windows.append(
+                {
+                    **batch["window_utc"],
+                    **batch["provenance"],
+                    "issue_time_utc": None,
+                }
+            )
         sources_by_window[source.name] = source_windows
         source_report[source.name] = {
             "expected_hours": len(hours),
