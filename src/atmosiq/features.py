@@ -1,0 +1,268 @@
+"""Build Lahore features using only records available at each issue cutoff."""
+
+import json
+from calendar import isleap
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
+from math import atan2, cos, degrees, hypot, isfinite, radians, sin, tau
+from pathlib import Path
+from statistics import mean
+from typing import Literal
+
+from atmosiq.analysis import CALM_WIND_LIMIT, FIELDS, timestamp
+from atmosiq.config import LAHORE_TIMEZONE
+from atmosiq.ingestion.hourly import utc_key
+from atmosiq.ingestion.operational import HOUR, utc_hour
+
+CITY = "lahore"
+LOCAL_TIME = timezone(timedelta(hours=5), LAHORE_TIMEZONE)
+METRICS = tuple(field for field in FIELDS if field != "rain_event")
+LAGS = (1, 3, 24)
+WINDOWS = (6, 24)
+CARRY_LIMIT_HOURS = {"temperature_2m": 2, "relative_humidity_2m": 2, "wind_speed_10m": 2}
+RecordEvidence = Literal["acquisition", "publication", "assumption", "unresolved"]
+Track = Literal["verified", "assumed", "retrospective"]
+
+
+@dataclass(frozen=True)
+class Record:
+    field: str
+    value: float | None
+    valid_at: datetime
+    source: str
+    kind: str
+    acquired_at: datetime | None = None
+    available_at: datetime | None = None
+    provider_run: datetime | None = None
+    evidence: RecordEvidence = "unresolved"
+    evidence_ref: str | None = None
+    published_issue_at: datetime | None = None
+
+    def eligibility(self, issue: datetime, track: Track) -> str | None:
+        if self.valid_at != utc_hour(self.valid_at):
+            raise ValueError("record valid time must be an exact hour")
+        times = (
+            issue,
+            self.acquired_at,
+            self.available_at,
+            self.provider_run,
+            self.published_issue_at,
+        )
+        if any(value is not None and value.utcoffset() is None for value in times):
+            raise ValueError("record and issue timestamps must include timezones")
+        if track == "retrospective" or self.evidence == "unresolved" or self.available_at is None:
+            return None
+        if self.available_at > issue or not self.evidence_ref:
+            return None
+        if self.published_issue_at is not None and self.published_issue_at > issue:
+            return None
+        if self.provider_run is not None and self.provider_run > self.available_at:
+            return None
+        is_forecast = self.kind in {"archived_forecast", "provider_forecast"}
+        if not is_forecast and self.kind != "modeled_aqi" and self.available_at < self.valid_at:
+            return None
+        if self.evidence == "acquisition":
+            if self.acquired_at is None or self.available_at < self.acquired_at:
+                return None
+            return "verified"
+        # A historical forecast needs identity of the actual run tied to the evidence.
+        if is_forecast and self.provider_run is None:
+            return None
+        if self.evidence == "publication":
+            return "verified"
+        if self.evidence == "assumption" and track == "assumed":
+            return "assumed"
+        return None
+
+
+def physical_value(field: str, value: float | None) -> float | None:
+    unit, lower, upper = FIELDS[field]
+    if (
+        value is None
+        or isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not isfinite(value)
+        or (lower is not None and value < lower)
+        or (upper is not None and value > upper)
+    ):
+        return None
+    if unit == "binary" and value not in (0, 1):
+        return None
+    return value
+
+
+def captured_records(root: Path) -> list[Record]:
+    """Read completed captures, retaining revisions and their individual evidence."""
+    records = []
+    for issue_file in sorted(root.glob("*/issue.json")):
+        issue = json.loads(issue_file.read_text(encoding="utf-8"))
+        issued = timestamp(issue["issued_at_utc"])
+        for name, info in issue["sources"].items():
+            if info["file"] != f"{name}.json" or Path(info["file"]).name != info["file"]:
+                raise ValueError("invalid source checkpoint identity")
+            path = issue_file.parent / info["file"]
+            source = json.loads(path.read_text(encoding="utf-8"))
+            if source["source"] != name:
+                raise ValueError("source checkpoint does not match its issue manifest")
+            acquired = timestamp(source["acquired_at_utc"])
+            available = timestamp(source["available_at_utc"])
+            if (
+                acquired != timestamp(info["acquired_at_utc"])
+                or not acquired <= available <= issued
+            ):
+                raise ValueError("source timing differs from its completed issue")
+            run = timestamp(source["provider_run_utc"]) if source["provider_run_utc"] else None
+            for item in source["records"]:
+                valid = timestamp(item["timestamp_utc"])
+                records.extend(
+                    Record(
+                        field,
+                        item[field],
+                        valid,
+                        source["source"],
+                        source["provenance"]["record_type"],
+                        acquired,
+                        available,
+                        run,
+                        "acquisition",
+                        path.as_posix(),
+                        issued,
+                    )
+                    for field in METRICS
+                    if field in item
+                )
+    return records
+
+
+def _calendar(hour: datetime) -> dict:
+    local = hour.astimezone(LOCAL_TIME)
+    day_phase = tau * local.hour / 24
+    year_phase = (
+        tau * (local.timetuple().tm_yday - 1 + local.hour / 24) / (365 + isleap(local.year))
+    )
+    return {
+        "hour": local.hour,
+        "day": local.day,
+        "weekday": local.weekday(),
+        "month": local.month,
+        "daily_sin": sin(day_phase),
+        "daily_cos": cos(day_phase),
+        "annual_sin": sin(year_phase),
+        "annual_cos": cos(year_phase),
+    }
+
+
+def _angle(angles: list[float]) -> float | None:
+    x = mean(cos(radians(value)) for value in angles)
+    y = mean(sin(radians(value)) for value in angles)
+    return degrees(atan2(y, x)) % 360 if hypot(x, y) > 1e-12 else None
+
+
+def feature_row(
+    records: list[Record], hour: datetime, cutoff: datetime, *, track: Track = "verified"
+) -> dict:
+    """Compute a feature row with a fixed issue cutoff shared by all of its windows."""
+    if hour != utc_hour(hour) or utc_hour(cutoff) != hour:
+        raise ValueError("issue cutoff must be within its UTC reference hour")
+    if track not in ("verified", "assumed", "retrospective"):
+        raise ValueError(f"unknown availability track {track}")
+    hour = utc_hour(hour)
+    # Allow enough earlier history to impute the oldest lag without extending the window.
+    selected = {}
+    for record in records:
+        if record.field not in METRICS or not hour - 26 * HOUR <= record.valid_at <= hour:
+            continue
+        eligibility = record.eligibility(cutoff, track)
+        if eligibility is None:
+            continue
+        key = (record.field, record.valid_at)
+        rank = (
+            eligibility == "verified",
+            record.available_at,
+            record.acquired_at or record.available_at,
+            record.source,
+            record.evidence_ref,
+        )
+        if key in selected and rank == selected[key][0] and record != selected[key][1]:
+            valid = utc_key(record.valid_at)
+            raise ValueError(f"conflicting revision for {record.field} at {valid}")
+        if key not in selected or rank > selected[key][0]:
+            selected[key] = (rank, record, eligibility)
+
+    def point(field: str, valid: datetime) -> tuple[float | None, int | None, str, str | None]:
+        for age in range(CARRY_LIMIT_HOURS.get(field, 0) + 1):
+            current = selected.get((field, valid - age * HOUR))
+            if current is None:
+                continue
+            _, record, evidence = current
+            value = physical_value(field, record.value)
+            if value is None:
+                continue
+            if field == "wind_direction_10m":
+                speed = selected.get(("wind_speed_10m", valid))
+                speed_value = physical_value("wind_speed_10m", speed[1].value) if speed else None
+                if (
+                    speed_value is None
+                    or speed_value < CALM_WIND_LIMIT
+                    or speed[1].source != record.source
+                ):
+                    return None, None, "missing", None
+                value %= 360
+                if speed[2] == "assumed":
+                    evidence = "assumed"
+            return value, age, evidence, record.source
+        return None, None, "missing", None
+
+    fields = _calendar(hour)
+    for field in METRICS:
+        circular = field == "wind_direction_10m"
+        points = [point(field, hour - index * HOUR) for index in range(max(LAGS) + 1)]
+        value, age, eligibility, source = points[0]
+        fields.update(
+            {
+                field: value,
+                f"{field}_missing": value is None or bool(age),
+                f"{field}_imputed": age is not None and age > 0,
+                f"{field}_age_hours": age,
+                f"{field}_availability": eligibility,
+                f"{field}_source": source,
+            }
+        )
+        for lag in LAGS:
+            lagged, lag_age, lag_eligibility, lag_source = points[lag]
+            fields.update(
+                {
+                    f"{field}_lag_{lag}h": lagged,
+                    f"{field}_lag_{lag}h_imputed": lag_age is not None and lag_age > 0,
+                    f"{field}_lag_{lag}h_availability": lag_eligibility,
+                    f"{field}_lag_{lag}h_source": lag_source,
+                }
+            )
+        previous = points[1][0]
+        change = value - previous if value is not None and previous is not None else None
+        fields[f"{field}_change_1h"] = (
+            (change + 180) % 360 - 180 if circular and change is not None else change
+        )
+        for width in WINDOWS:
+            window = points[:width]
+            amounts = [item[0] for item in window if item[0] is not None]
+            prefix = f"{field}_rolling_{width}h"
+            fields[f"{prefix}_count"] = len(amounts)
+            fields[f"{prefix}_imputed_count"] = sum(
+                item[1] is not None and item[1] > 0 for item in window
+            )
+            fields[f"{prefix}_assumed_count"] = sum(item[2] == "assumed" for item in window)
+            fields[f"{prefix}_mean"] = (
+                (_angle(amounts) if circular else mean(amounts)) if len(amounts) == width else None
+            )
+        if circular:
+            fields[f"{field}_sin"] = sin(radians(value)) if value is not None else None
+            fields[f"{field}_cos"] = cos(radians(value)) if value is not None else None
+
+    return {
+        "location_id": CITY,
+        "issue_hour_utc": utc_key(hour),
+        "issued_at_utc": cutoff.astimezone(UTC).isoformat(),
+        "track": track,
+        "features": fields,
+    }

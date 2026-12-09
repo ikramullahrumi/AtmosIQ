@@ -48,4 +48,6 @@ For multi-season diagnostics, station comparisons, and reusable figures, install
 
 For the complete December 2024–November 2026 period, the [full historical assessment](docs/lahore-full-history.md) documents request logging, cache-only replay, the dataset manifest, and the calendar-based audit command.
 
+The [forecasting data foundation](docs/forecasting-data.md) documents the hourly pilot, issue-time features, candidate targets, and reproducible eligibility reports.
+
 See the [requirements](docs/requirements.md) and [project progress tracker](docs/project-progress.md) for implementation status, provider coverage, and the next milestone.
