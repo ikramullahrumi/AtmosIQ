@@ -1,13 +1,14 @@
 # AtmosIQ project progress
 
-**Updated December 9, 2026.** The first Lahore weather ingestion command runs against a local fixture and the Open-Meteo archive. The [approved requirements](requirements.md) define the implementation scope and acceptance criteria.
+**Updated December 9, 2026.** The Lahore ingestion command is merged into `develop`. The historical backfill adds a verified 30-day sample covering weather, UV, and US AQI. The [approved requirements](requirements.md) define the implementation scope and acceptance criteria.
 
 ## Verified checkpoint
 
 - **Repository preparation complete.** GitHub CLI and SSH access were verified, the requirements and their multi-horizon correction were approved, and [PR #1](https://github.com/ikramullahrumi/AtmosIQ/pull/1) was merged into `develop`. The merge commit is `0ba028007c5c36c1bf34f2919676cc3c1a65a3e3`, with approved head `0877730fac0ed945fbada522433366b2aa4980a1` as a parent. Local `develop` matches the remote merge commit.
 - **Source review partial.** The repository overview and approved requirements are available. The original roadmap, assignment briefs, and mentor materials were unavailable in the project sources reviewed. Verify the six-category scope and submission details against the briefs when available, along with the hourly horizons and dashboard coverage, the meaning of +24-hour labels, any prescribed forecasting or evaluation method, and guidance on free providers and historical coverage.
-- **First application slice verified locally.** The feature branch has a Python CLI, an ERA5 archive adapter, UTC normalization, snapshot output, and 23 tests. Ruff passed. Two fixture runs each produced 24 of 24 hours with identical output. A live archive run also returned 24 of 24 hours with no missing hours, duplicates, or incomplete records.
-- **PR automation.** The feature branch adds Python 3.13 lint and test jobs for pull requests targeting `develop` or `main` and pushes to either branch. See the [feature branch workflow runs](https://github.com/ikramullahrumi/AtmosIQ/actions?query=branch%3Afeat%2Flahore-weather-ingestion) for execution results. `main` remains the default branch. Production schedules and deployment are pending.
+- **First application slice merged.** [PR #2](https://github.com/ikramullahrumi/AtmosIQ/pull/2) merged into `develop` at `8a5f0f50fbb306fbb0ee780175a749222f109757`. The merge includes approved head `72ddaa8a9b352e24e10bf9eabbf70b37b93daeeb`, which passed [Python CI](https://github.com/ikramullahrumi/AtmosIQ/actions/runs/48259125723). Local and remote `develop` matched the merge commit before the historical work began.
+- **Historical backfill verified.** `feat/lahore-historical-backfill` produced 720 complete, unique UTC rows across January 1–30, 2025. All 15 source checkpoints replayed offline with identical output. Ruff and all 30 offline tests passed locally. See the [coverage report](lahore-historical-coverage.md) and [feature branch workflow runs](https://github.com/ikramullahrumi/AtmosIQ/actions?query=branch%3Afeat%2Flahore-historical-backfill).
+- **PR automation.** Python 3.13 CI runs lint and fixture-backed tests for pull requests targeting `develop` or `main` and pushes to either branch. `main` remains the default branch. Production schedules and deployment are pending.
 
 ## Roadmap
 
@@ -15,8 +16,9 @@
 |---|---|---|---|
 | Repository preparation | Complete | GitHub and SSH access | Approved requirements on `develop`, verified merge, and synchronized local checkout. |
 | Source review and provider feasibility | Partial | Approved requirements, then provider samples and original materials where available | Map all outputs to candidate historical and hourly sources. Verify Lahore coverage, usage terms, UV coverage, AQI scale, units, observation availability, and station or grid provenance. Record gaps against the historical coverage target and reconcile source guidance when available. R01, R43, R44. |
-| First runnable ingestion slice | Implemented and locally verified | Merged `develop` and a sample Lahore feed | The Python CLI writes UTC hourly records with grid provenance and quality results. A fixture replay and a live archive window both passed. The feature PR carries the CI evidence. R02, R33–R36, R44. |
-| Data pipeline and EDA | Pending | Ingestion slice and viable sources for all outputs | Use one pipeline for backfill and hourly runs. Add fusion, missing-input handling, lag and rolling features, Hopsworks raw and feature storage, per-horizon targets, and EDA for all six categories. Deliver a coverage and quality report, a repeatable backfill, and matching backfill and hourly feature samples. R01–R08, R27, R43–R45. |
+| First runnable ingestion slice | Complete | Merged `develop` and a sample Lahore feed | The Python CLI writes UTC hourly records with grid provenance and quality results. Fixture and live archive runs passed, and PR #2 merged. R02, R33–R36, R44. |
+| Historical multi-source backfill | Implemented and verified on the feature branch | First ingestion slice and three overlapping historical feeds | Backfill produced 720 aligned hours, a coverage report, and an identical offline replay. R01, R02, R33, R35, R36, R43, R44. |
+| Data pipeline and EDA | Pending | Historical backfill, expanded coverage and station assessment, and viable sources for all outputs | Assess field eligibility, plan missing-input handling, and add lag and rolling features. Integrate Hopsworks raw and feature storage and per-horizon targets. Verify EDA across all six categories and consistency between backfill and hourly features. R01–R08, R27, R43–R45. |
 | Forecasting and model registry | Pending | Feature and target history, EDA, and chronological split | Build the persistence baseline, compare the three model families over 18 category–family combinations, and evaluate each output at +1 through +24 and in aggregate. Deliver leakage checks, model and baseline comparison tables, a held-out evaluation, and versioned registry and promotion evidence. R09–R14, R37, R39. |
 | Agents and monitoring | Pending | A registered model, forecast and observation history, and documented alert thresholds | Run Forecast, Alert, Weather Report, and Drift in one LangGraph graph. Persist the Forecast Ledger and activity logs, exercise alert and daily report triggers, verify LLM fallback behavior, and prove that tested drift breaches notify the team and initiate retraining. R15–R23, R29, R40. |
 | Scheduled operations and CI/CD | Pending, with PR CI starting in the first coding milestone | Runnable pipeline and training commands, managed-service access, and a release to the default branch for production schedules | Verify hourly ingestion and inference, daily training, drift-triggered training, and daily and alert-triggered reporting. Connect workflow runs to data, models, and forecasts. Verify deployment and failure recovery. R14, R19, R20, R24, R32, R38, R40. |
@@ -36,13 +38,13 @@ Production schedules depend on the workflow files being present on `main`, the c
 
 ## Requirement progress
 
-- **Complete on the feature branch:** R34 configures Lahore's name, coordinates, and display timezone. This feed uses a grid cell as its source.
-- **Partial:** R01 and R43 have weather, UV, and air-quality sample evidence. A full coverage audit and provider selection are pending. R02, R35, and R36 have one-feed normalization, snapshot replay, and quality reporting. Multi-source fusion, incremental recovery, and imputation accounting are pending. R33 has UTC output, with display conversion pending. R44 has archive source, grid, model, units and time basis, with source-specific availability timestamps pending. R38 has credential-free execution and local environment settings, with hosted service secrets pending.
-- **Pending:** All other application requirements, including R24 production jobs, remain open. The scope of this milestone is the local archive ingestion slice and PR validation.
+- **Complete:** R34 configures the study area on `develop`. R02 is verified on the historical feature branch with one record per Lahore hour, exact UTC alignment, declared field sources in overlapping periods, and duplicate-free replay.
+- **Partial:** R01 and R43 have 30 days of weather, UV, and modeled AQI evidence. Seasonal coverage, direct station comparison, and operational feeds remain open. R33 stores UTC, with dashboard timezone conversion pending. R35 has resumable historical checkpoints, with operational incremental ingestion pending. R36 has per-source and per-field quality counts, with imputation accounting pending. R44 preserves classification, grid, model, units, and valid times. Verified per-record availability and forecast issue times remain open. R38 has credential-free local execution and CI, with hosted secrets pending.
+- **Pending:** Other application requirements remain open, including R24 production schedules, R27 EDA, feature storage, modeling, and the dashboard. The rain-event label in this sample precedes the model training work in R08 and R39.
 
 ## Lahore provider feasibility
 
-The live samples requested Lahore at 31.5204° N, 74.3587° E. The returned coordinates describe the grid used by each endpoint. Sampled responses declared zero UTC offset and ISO hourly timestamps. They did not provide per-record availability or issue timestamps.
+See the [30-day coverage report](lahore-historical-coverage.md) for the selected historical feeds, units, timing limitations, alignment, and reproducibility evidence. The initial endpoint discovery results are recorded below.
 
 | Candidate | Verified evidence | Outstanding work |
 |---|---|---|
@@ -56,6 +58,6 @@ Open-Meteo's free endpoint is for non-commercial use. Its published limits are 6
 
 ## Next coding milestone
 
-Build the provider coverage inventory and a bounded historical backfill. Start by checking date ranges and gaps for weather, UV, and AQI, distinguishing reanalysis, station measurements, and provider forecasts. Choose source combinations, audit observation availability, and use the findings to extend the ingestion program toward multi-source hourly records and resumable backfills. Use the documented quality output to support the first coverage report.
+Run exploratory analysis on the integrated sample and expand the coverage audit across seasons. Measure source gaps, lag and update behavior, rain-event balance, circular wind characteristics, and agreement between modeled and measured AQI where available. Use the findings to define eligible features and targets, then build the first Hopsworks feature groups and verify issue-time leakage controls before model training.
 
 Update this tracker in the same change as each milestone with its status, evidence links or commands, blockers, and next action. Close a requirement in the requirements document when its acceptance criteria have evidence. Routine code, tests, and documentation can proceed within the approved scope. Bring material scope or architecture decisions, repository settings changes, public deployment decisions, and merges back for explicit approval.
