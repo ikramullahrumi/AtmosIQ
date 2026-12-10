@@ -50,4 +50,6 @@ For the complete December 2024–November 2026 period, the [full historical asse
 
 The [forecasting data foundation](docs/forecasting-data.md) documents the hourly pilot, issue-time features, candidate targets, and reproducible eligibility reports.
 
+The [baseline forecasting report](docs/baseline-forecasting.md) documents the historical proxy policy and reproduces validation for climatology and same-hour-yesterday persistence.
+
 See the [requirements](docs/requirements.md) and [project progress tracker](docs/project-progress.md) for implementation status, provider coverage, and the next milestone.

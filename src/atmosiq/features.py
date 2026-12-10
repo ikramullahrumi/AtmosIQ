@@ -2,6 +2,7 @@
 
 import json
 from calendar import isleap
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from math import atan2, cos, degrees, hypot, isfinite, radians, sin, tau
@@ -152,10 +153,15 @@ def _calendar(hour: datetime) -> dict:
     }
 
 
-def _angle(angles: list[float]) -> float | None:
+def circular_mean(angles: Sequence[float]) -> float | None:
+    if not angles:
+        return None
     x = mean(cos(radians(value)) for value in angles)
     y = mean(sin(radians(value)) for value in angles)
-    return degrees(atan2(y, x)) % 360 if hypot(x, y) > 1e-12 else None
+    if hypot(x, y) <= 1e-12:
+        return None
+    angle = degrees(atan2(y, x)) % 360
+    return 0.0 if angle == 360 else angle
 
 
 def feature_row(
@@ -253,7 +259,9 @@ def feature_row(
             )
             fields[f"{prefix}_assumed_count"] = sum(item[2] == "assumed" for item in window)
             fields[f"{prefix}_mean"] = (
-                (_angle(amounts) if circular else mean(amounts)) if len(amounts) == width else None
+                (circular_mean(amounts) if circular else mean(amounts))
+                if len(amounts) == width
+                else None
             )
         if circular:
             fields[f"{field}_sin"] = sin(radians(value)) if value is not None else None
