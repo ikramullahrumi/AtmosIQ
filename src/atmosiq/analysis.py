@@ -270,6 +270,33 @@ def compare_pm25(window: UtcWindow, paths: Iterable[Path], cams: dict) -> dict:
         for row in batch["records"]
         if row["pm2_5"] is not None
     }
+    return compare_station(
+        window,
+        paths,
+        model_values,
+        parameter="pm25",
+        station_unit="μg/m3",
+        unit="μg/m³",
+        limits=(0, None),
+        provenance=batch["provenance"],
+        model_key="cams",
+    )
+
+
+def compare_station(
+    window: UtcWindow,
+    paths: Iterable[Path],
+    model_values: dict[datetime, float],
+    *,
+    parameter: str,
+    station_unit: str,
+    unit: str,
+    limits: tuple[float | None, float | None],
+    provenance: dict,
+    model_key: str = "modeled",
+) -> dict:
+    """Match one station sensor and model series on exact UTC valid hours."""
+    low, high = limits
     measured = {}
     sensors = set()
     locations = set()
@@ -278,24 +305,28 @@ def compare_pm25(window: UtcWindow, paths: Iterable[Path], cams: dict) -> dict:
     for path in paths:
         with gzip.open(path, "rt", encoding="utf-8", newline="") as handle:
             for row in csv.DictReader(handle):
-                if row["parameter"] != "pm25":
+                if row["parameter"] != parameter:
                     continue
                 hour = timestamp(row["datetime"])
                 if not window.start_date <= hour.date() <= window.end_date:
                     continue
                 if hour.minute or hour.second or hour.microsecond:
                     raise ValueError("station comparison requires hourly measurements")
-                if normalize("NFKC", row["units"]) != "μg/m3":
-                    raise ValueError(f"unexpected station PM2.5 units: {row['units']}")
+                if normalize("NFKC", row["units"]) != station_unit:
+                    raise ValueError(f"unexpected station {parameter} units: {row['units']}")
                 value = float(row["value"])
-                if not isfinite(value) or value < 0:
-                    raise ValueError("invalid station PM2.5")
+                if (
+                    not isfinite(value)
+                    or (low is not None and value < low)
+                    or (high is not None and value > high)
+                ):
+                    raise ValueError(f"invalid station {parameter}")
                 sensors.add(row["sensors_id"])
                 locations.add(row["location_id"])
                 grids.add((float(row["lat"]), float(row["lon"])))
                 if hour in measured:
                     if measured[hour] != value:
-                        raise ValueError(f"conflicting station PM2.5 at {utc_key(hour)}")
+                        raise ValueError(f"conflicting station {parameter} at {utc_key(hour)}")
                     duplicates += 1
                 measured[hour] = value
     if len(sensors) > 1 or len(locations) > 1 or len(grids) > 1:
@@ -305,21 +336,21 @@ def compare_pm25(window: UtcWindow, paths: Iterable[Path], cams: dict) -> dict:
     pairs = [(measured[hour], model_values[hour]) for hour in overlap]
     errors = [modeled - observed for observed, modeled in pairs]
     return {
-        "unit": "μg/m³",
+        "unit": unit,
         "location_id": next(iter(locations), None),
         "sensor_id": next(iter(sensors), None),
         "station_grid": next(iter(grids), None),
         "station_hours": len(measured),
         "station_duplicate_rows": duplicates,
         "modeled_hours": len(model_values),
-        "model_provenance": batch["provenance"],
+        "model_provenance": provenance,
         **_correlation(pairs),
         "first_pair_utc": utc_key(overlap[0]) if overlap else None,
         "last_pair_utc": utc_key(overlap[-1]) if overlap else None,
         "mean_bias": mean(errors) if errors else None,
         "mae": mean(map(abs, errors)) if errors else None,
         "matched": [
-            {"timestamp_utc": utc_key(hour), "station": observed, "cams": modeled}
+            {"timestamp_utc": utc_key(hour), "station": observed, model_key: modeled}
             for hour, (observed, modeled) in zip(overlap, pairs, strict=True)
         ],
     }

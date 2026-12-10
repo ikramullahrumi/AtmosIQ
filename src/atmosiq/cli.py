@@ -10,9 +10,12 @@ from datetime import date
 from math import isfinite
 from pathlib import Path
 
+from atmosiq.analysis import timestamp
 from atmosiq.config import DEFAULT_OUTPUT, DEFAULT_TIMEOUT_SECONDS
+from atmosiq.features import captured_records, feature_row
 from atmosiq.ingestion.backfill import collect_history
 from atmosiq.ingestion.hourly import UtcWindow
+from atmosiq.ingestion.operational import collect_hour
 from atmosiq.ingestion.providers.open_meteo import fetch_archive, normalize_archive
 from atmosiq.ingestion.storage import write_snapshot
 
@@ -63,6 +66,9 @@ def main(argv: list[str] | None = None) -> int:
     backfill.add_argument("--checkpoint-dir", type=Path, default=Path("artifacts/backfill-cache"))
     backfill.add_argument("--cache-only", action="store_true", help="replay without network access")
     backfill.add_argument("--request-log", type=Path, help="append acquisition timing and requests")
+    collect = commands.add_parser("collect", help="capture available Lahore provider forecasts")
+    collect.add_argument("--output-dir", type=Path, default=Path("artifacts/lahore-live"))
+    collect.add_argument("--scheduled-hour", type=timestamp, help="intended UTC hourly slot")
     for command in (ingest, backfill):
         command.add_argument(
             "--start", type=date.fromisoformat, required=True, help="first UTC date"
@@ -72,6 +78,25 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "collect":
+            issue = collect_hour(
+                args.output_dir, scheduled=args.scheduled_hour, timeout=_http_timeout()
+            )
+            scheduled = timestamp(issue["scheduled_hour_utc"])
+            features = feature_row(
+                captured_records(args.output_dir),
+                timestamp(issue["issue_hour_utc"]),
+                timestamp(issue["issued_at_utc"]),
+            )
+            write_snapshot(
+                args.output_dir / scheduled.strftime("%Y%m%dT%HZ") / "features.json", features
+            )
+            print(
+                f"Lahore issue {issue['issue_hour_utc']} recorded at {issue['issued_at_utc']} "
+                f"with {len(issue['sources'])} sources and "
+                f"{len(issue['missed_hours_utc'])} missed hours."
+            )
+            return 0
         window = UtcWindow(args.start, args.end)
         if args.command == "backfill":
             output = args.output or Path("artifacts/lahore-history.json")
