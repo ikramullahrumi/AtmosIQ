@@ -1,7 +1,10 @@
 """Hourly target keys and chronological label masks for Lahore."""
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
 
 from atmosiq.analysis import CALM_WIND_LIMIT, timestamp
 from atmosiq.features import CITY, physical_value
@@ -54,6 +57,20 @@ class Label:
         )
 
 
+def load_archive(history: Path, manifest: Path) -> tuple[dict, str, datetime | None]:
+    data = history.read_bytes()
+    metadata = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    checksum = sha256(data).hexdigest()
+    if metadata["dataset_sha256"] != checksum:
+        raise ValueError("historical snapshot differs from its acquisition manifest")
+    completed = [
+        timestamp(run["finished_at_utc"])
+        for run in metadata["acquisition_runs"]
+        if run["status"] == "complete"
+    ]
+    return json.loads(data), checksum, max(completed, default=None)
+
+
 def historical_labels(snapshot: dict, *, known_by: datetime | None = None) -> dict:
     """Keep historical values as candidates, even when a later receipt date is known."""
     if known_by is not None and known_by.utcoffset() is None:
@@ -92,14 +109,14 @@ def _status(
         return "split_boundary"
     if label is None or label.value is None:
         return "missing"
-    if _label_value(output, label) is None:
+    if label_value(output, label) is None:
         return "invalid"
     if label.status not in {"measured", "validated_proxy"}:
         return "candidate_proxy"
     return "usable" if label.usable(cutoff) and label.available_at >= valid else "unavailable"
 
 
-def _label_value(output: str, label: Label) -> float | None:
+def label_value(output: str, label: Label) -> float | None:
     field = "rain_event" if output == "rain_probability" else OUTPUTS[output]
     value = physical_value(field, label.value)
     return value % 360 if output == "wind_direction_10m" and value is not None else value
@@ -118,7 +135,7 @@ def target_rows(hour: datetime, split: Split, labels: dict, *, cutoff: datetime 
             status = _status(output, label, valid, split, cutoff)
             # Never materialize a label from the next partition in the earlier partition.
             candidate = label if status != "split_boundary" else None
-            value = _label_value(output, candidate) if candidate is not None else None
+            value = label_value(output, candidate) if candidate is not None else None
             yield {
                 "location_id": CITY,
                 "issue_hour_utc": utc_key(hour),

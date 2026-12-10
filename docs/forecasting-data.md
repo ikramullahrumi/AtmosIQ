@@ -81,3 +81,5 @@ git diff --check
 For a later approved hosted test, install `.[store]`, use securely supplied `HOPSWORKS_PROJECT` and `HOPSWORKS_API_KEY` values, and add `--hosted-smoke` to the foundation command. The smoke test writes the same bounded sample twice and checks that it reads back each key once. [Hopsworks Feature Group API](https://docs.hopsworks.ai/latest/python-api/hsfs/feature_group/)
 
 The work advances R01–R08, R10, R24, R33, R35–R38, R44 and R45. Hosted storage, scheduled runs, label qualification and forecasting readiness still require evidence.
+
+The [baseline forecasting report](baseline-forecasting.md) records a separately scoped research policy for the frozen proxy archive. The strict eligibility counts above still apply to the availability-qualified path.

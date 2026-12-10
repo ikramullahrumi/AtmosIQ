@@ -5,7 +5,6 @@ import json
 import sys
 from dataclasses import asdict
 from datetime import date
-from hashlib import file_digest
 from pathlib import Path
 
 from atmosiq.analysis import compare_pm25, compare_station, timestamp
@@ -14,25 +13,18 @@ from atmosiq.features import LOCAL_TIME, captured_records, feature_row
 from atmosiq.ingestion.hourly import UtcWindow
 from atmosiq.ingestion.providers.historical_sources import AQI, UV, WEATHER
 from atmosiq.ingestion.storage import write_snapshot
-from atmosiq.targets import OUTPUTS, SPLITS, historical_labels, split_manifest, target_rows
+from atmosiq.targets import (
+    OUTPUTS,
+    SPLITS,
+    historical_labels,
+    load_archive,
+    split_manifest,
+    target_rows,
+)
 
 
 def _read(path: Path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
-
-
-def _known_by(history: Path, manifest: Path):
-    metadata = _read(manifest)
-    with history.open("rb") as handle:
-        checksum = file_digest(handle, "sha256").hexdigest()
-    if metadata["dataset_sha256"] != checksum:
-        raise ValueError("historical snapshot differs from its acquisition manifest")
-    completed = [
-        timestamp(run["finished_at_utc"])
-        for run in metadata["acquisition_runs"]
-        if run["status"] == "complete"
-    ]
-    return max(completed, default=None)
 
 
 def _eligibility(history: dict, captures: list[dict]) -> dict:
@@ -154,8 +146,7 @@ def main(argv: list[str] | None = None) -> int:
             for path in (args.history, args.manifest)
         ):
             raise ValueError("report directory must be separate from the historical inputs")
-        history = _read(args.history)
-        known_by = _known_by(args.history, args.manifest)
+        history, _, known_by = load_archive(args.history, args.manifest)
         labels = historical_labels(history, known_by=known_by)
         captures, issues = _capture_report(args.captures, args.output_dir)
         first = SPLITS[0].start
@@ -188,9 +179,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"AtmosIQ foundation failed: {error}", file=sys.stderr)
         return 1
 
-    print(
-        f"Wrote data reports and {len(captures)} operational issues to {args.output_dir}"
-    )
+    print(f"Wrote data reports and {len(captures)} operational issues to {args.output_dir}")
     return 0
 
 
