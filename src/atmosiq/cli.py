@@ -12,6 +12,7 @@ from pathlib import Path
 
 from atmosiq.analysis import timestamp
 from atmosiq.config import DEFAULT_OUTPUT, DEFAULT_TIMEOUT_SECONDS
+from atmosiq.ingestion.archive import manifest_path, publish_archive
 from atmosiq.ingestion.backfill import collect_history
 from atmosiq.ingestion.hourly import UtcWindow
 from atmosiq.ingestion.operational import collect_hour
@@ -21,8 +22,9 @@ from atmosiq.ingestion.storage import write_snapshot
 
 @contextmanager
 def _record_backfill(path: Path | None, window: UtcWindow):
+    evidence = {}
     if path is None:
-        yield
+        yield evidence
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("atmosiq.ingestion")
@@ -34,10 +36,11 @@ def _record_backfill(path: Path | None, window: UtcWindow):
     logger.info("start\t%s\t%s", window.start_date, window.end_date)
     completed = False
     try:
-        yield
+        yield evidence
         completed = True
     finally:
-        logger.info("complete" if completed else "interrupted")
+        status = "complete" if completed else "interrupted"
+        logger.info("%s\t%s", status, json.dumps(evidence))
         logger.removeHandler(handler)
         logger.setLevel(level)
         handler.close()
@@ -90,25 +93,44 @@ def main(argv: list[str] | None = None) -> int:
         window = UtcWindow(args.start, args.end)
         if args.command == "backfill":
             output = args.output or Path("artifacts/lahore-history.json")
-            if output.resolve().is_relative_to(args.checkpoint_dir.resolve()):
-                raise ValueError("output path must be outside the checkpoint directory")
+            provenance = manifest_path(output)
+            paths = {output.resolve(), provenance.resolve()}
+            checkpoint_root = args.checkpoint_dir.resolve()
+            if len(paths) != 2 or any(path.is_relative_to(checkpoint_root) for path in paths):
+                raise ValueError("output and manifest must be distinct and outside checkpoints")
             if args.request_log and (
-                args.request_log.resolve() == output.resolve()
-                or args.request_log.resolve().is_relative_to(args.checkpoint_dir.resolve())
+                args.request_log.resolve() in paths
+                or args.request_log.resolve().is_relative_to(checkpoint_root)
             ):
-                raise ValueError("request log must be separate from the output and checkpoints")
-            with _record_backfill(args.request_log, window):
-                dataset = collect_history(
-                    window,
-                    args.checkpoint_dir,
-                    timeout=DEFAULT_TIMEOUT_SECONDS if args.cache_only else _http_timeout(),
-                    cache_only=args.cache_only,
+                raise ValueError("request log must be separate from outputs and checkpoints")
+            captures = []
+            with _record_backfill(args.request_log, window) as event:
+                try:
+                    dataset = collect_history(
+                        window,
+                        args.checkpoint_dir,
+                        timeout=DEFAULT_TIMEOUT_SECONDS if args.cache_only else _http_timeout(),
+                        cache_only=args.cache_only,
+                        capture_log=captures,
+                    )
+                finally:
+                    downloaded = sum(new for _, new in captures)
+                    event.update(downloaded=downloaded, reused=len(captures) - downloaded)
+                acquisition, existed = publish_archive(
+                    output, provenance, dataset, [entry for entry, _ in captures]
                 )
-                write_snapshot(output, dataset)
+                if downloaded:
+                    mode = "resumed" if event["reused"] else "acquired"
+                elif not existed:
+                    mode = "reconstructed"
+                else:
+                    mode = "verified" if args.cache_only else "replayed"
+                event.update(mode=mode, acquisition_id=acquisition["id"])
             coverage = dataset["coverage"]["alignment"]
             print(
                 f"Wrote {len(dataset['records'])} hourly records to {output} "
-                f"({coverage['hours_with_all_variables']} hours with all variables)."
+                f"({coverage['hours_with_all_variables']} hours with all variables). "
+                f"Archive {mode}; manifest {provenance}."
             )
             return 0
 

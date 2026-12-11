@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
-def write_snapshot(path: Path, dataset: dict) -> None:
+def write_snapshot(path: Path, dataset: dict, *, overwrite: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -15,7 +15,10 @@ def write_snapshot(path: Path, dataset: dict) -> None:
             temporary = Path(handle.name)
             json.dump(dataset, handle, ensure_ascii=False, allow_nan=False, indent=2)
             handle.write("\n")
-        temporary.replace(path)
+        if overwrite:
+            temporary.replace(path)
+        else:
+            path.hardlink_to(temporary)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

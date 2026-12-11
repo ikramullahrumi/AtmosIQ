@@ -1,5 +1,6 @@
 import json
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from urllib.error import HTTPError
@@ -8,10 +9,14 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from atmosiq.cli import main
+from atmosiq.history import manifest
 from atmosiq.ingestion import backfill
+from atmosiq.ingestion.archive import manifest_path
 from atmosiq.ingestion.hourly import UtcWindow
 from atmosiq.ingestion.providers import open_meteo
 from atmosiq.ingestion.providers.historical_sources import AQI, UV, WEATHER
+from atmosiq.ingestion.storage import write_snapshot
+from atmosiq.targets import historical_labels, load_archive
 
 FIXTURES = Path(__file__).parents[1] / "fixtures"
 DAY = date(2025, 1, 15)
@@ -90,7 +95,7 @@ def test_uv_and_aqi_contract_reject_wrong_units(source, field):
 def test_resume_reuses_good_chunks_and_preserves_output_on_failure(tmp_path, monkeypatch, capsys):
     checkpoints = tmp_path / "chunks"
     output = tmp_path / "history.json"
-    output.write_text('{"prior":true}\n', encoding="utf-8")
+    write_snapshot(output, {"prior": True})
     previous = output.read_bytes()
     failed = (UV.name, DAY + timedelta(days=7))
     calls = []
@@ -117,7 +122,8 @@ def test_resume_reuses_good_chunks_and_preserves_output_on_failure(tmp_path, mon
 
     should_fail = False
     calls.clear()
-    assert main(args) == 0
+    output = tmp_path / "resumed.json"
+    assert main([*args, "--output", str(output)]) == 0
     assert len(calls) == 3 and calls[0] == failed
     assert not set(earlier_calls).intersection(calls)
     snapshot = output.read_bytes()
@@ -125,9 +131,224 @@ def test_resume_reuses_good_chunks_and_preserves_output_on_failure(tmp_path, mon
     assert len(result["records"]) == 192
     assert result["coverage"]["alignment"]["hours_with_all_variables"] == 2
     calls.clear()
-    assert main([*args, "--cache-only"]) == 0
+    assert main([*args, "--output", str(output), "--cache-only"]) == 0
     assert calls == []
     assert output.read_bytes() == snapshot
+
+
+def _read(path):
+    return json.loads(path.read_bytes())
+
+
+def _archive_args(tmp_path, *, output="archive.json", days=1):
+    return [
+        "backfill", "--start", str(DAY), "--end", str(DAY + timedelta(days=days - 1)),
+        "--checkpoint-dir", str(tmp_path / "checkpoints"),
+        "--output", str(tmp_path / output), "--request-log", str(tmp_path / "requests.tsv"),
+    ]
+
+
+def _complete_payload(source, window):
+    raw = sparse_payload(source, window)
+    hours = list(window.hours())
+    raw["hourly"]["time"] = [hour.isoformat() for hour in hours]
+    for field in source.fields:
+        raw["hourly"][field] = [0] * len(hours)
+    return raw
+
+
+def test_archive_identity_survives_zero_request_replays_and_reconstruction(tmp_path, monkeypatch):
+    acquired = datetime(2026, 12, 9, tzinfo=UTC)
+    current = acquired
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current
+
+    requests = []
+
+    def fetch(source, window, *args, **options):
+        requests.append(source.name)
+        return _complete_payload(source, window)
+
+    monkeypatch.setattr(backfill, "datetime", Clock)
+    monkeypatch.setattr(backfill, "fetch_hourly", fetch)
+    args = _archive_args(tmp_path)
+    assert main(args) == 0
+    history = tmp_path / "archive.json"
+    sidecar = manifest_path(history)
+    saved = sidecar.read_bytes()
+    dataset, digest, cutoff = load_archive(history, sidecar)
+    acquisition = _read(sidecar)["acquisition"]
+    assert len(dataset["records"]) == 24
+    assert cutoff == acquired
+    assert acquisition["status"] == "complete"
+    assert acquisition["completed_at_utc"] == acquired.isoformat()
+    assert digest == acquisition["dataset_sha256"]
+    assert len(acquisition["checkpoints"]) == 3
+    checkpoints = tmp_path / "checkpoints"
+    for item in acquisition["checkpoints"]:
+        assert item["sha256"] == sha256((checkpoints / item["path"]).read_bytes()).hexdigest()
+        assert item["source"]["model"]
+
+    current += timedelta(days=2)
+    replay = tmp_path / "replay.json"
+    assert main([*args, "--cache-only"]) == 0
+    assert main([*args, "--cache-only"]) == 0
+    assert main(args) == 0
+    assert main([*_archive_args(tmp_path, output=replay.name), "--cache-only"]) == 0
+    assert requests == [WEATHER.name, UV.name, AQI.name]
+    assert sidecar.read_bytes() == manifest_path(replay).read_bytes() == saved
+    assert history.read_bytes() == replay.read_bytes()
+
+    rollup = manifest(history, dataset, checkpoints, tmp_path / "requests.tsv")
+    assert rollup["acquisition"] == acquisition
+    assert [run["evidence"]["mode"] for run in rollup["acquisition_runs"]] == [
+        "acquired", "verified", "verified", "replayed", "reconstructed"
+    ]
+    report_path = tmp_path / "report-manifest.json"
+    write_snapshot(report_path, rollup)
+    assert load_archive(history, report_path) == load_archive(replay, manifest_path(replay))
+    labels = historical_labels(dataset, known_by=cutoff)
+    assert all(
+        label.status == "candidate_proxy" and not label.usable(current)
+        for outputs in labels.values()
+        for label in outputs.values()
+    )
+
+
+def test_archive_resume_binds_reused_receipts_with_actual_new_downloads(tmp_path, monkeypatch):
+    first = datetime(2026, 12, 9, tzinfo=UTC)
+    current = first
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current
+
+    def fetch(source, window, *args, **options):
+        if current == first and source is UV:
+            raise OSError("temporary provider failure")
+        return _complete_payload(source, window)
+
+    monkeypatch.setattr(backfill, "datetime", Clock)
+    monkeypatch.setattr(backfill, "fetch_hourly", fetch)
+    args = _archive_args(tmp_path)
+    history = tmp_path / "archive.json"
+    sidecar = manifest_path(history)
+    assert main(args) == 1
+    assert not history.exists() and not sidecar.exists()
+    retained = next((tmp_path / "checkpoints" / WEATHER.name).glob("*.json"))
+    previous = retained.read_bytes()
+    current += timedelta(hours=1)
+    assert main(args) == 0
+    assert retained.read_bytes() == previous
+    dataset, _, cutoff = load_archive(history, sidecar)
+    assert cutoff == current
+    acquisition = _read(sidecar)["acquisition"]
+    assert {item["retrieved_at_utc"] for item in acquisition["checkpoints"]} == {
+        first.isoformat(), current.isoformat()
+    }
+    rollup = manifest(history, dataset, tmp_path / "checkpoints", tmp_path / "requests.tsv")
+    first_run, resumed = rollup["acquisition_runs"]
+    assert first_run["status"] == "interrupted"
+    assert first_run["evidence"] == {"downloaded": 1, "reused": 0}
+    assert resumed["evidence"] == {
+        "mode": "resumed", "downloaded": 2, "reused": 1, "acquisition_id": acquisition["id"],
+    }
+
+
+def test_changed_checkpoint_generations_preserve_existing_archive(tmp_path, monkeypatch):
+    monkeypatch.setattr(backfill, "fetch_hourly", _complete_fixture)
+    args = _archive_args(tmp_path)
+    assert main(args) == 0
+    history = tmp_path / "archive.json"
+    sidecar = manifest_path(history)
+    data, original = history.read_bytes(), sidecar.read_bytes()
+    checkpoints = tmp_path / "checkpoints"
+    changed = next((checkpoints / AQI.name).glob("*.json"))
+    changed.write_bytes(changed.read_bytes() + b"\n")
+    assert main([*args, "--cache-only"]) == 1
+    assert (history.read_bytes(), sidecar.read_bytes()) == (data, original)
+    with pytest.raises(ValueError, match="checkpoint differs"):
+        manifest(history, _read(history), checkpoints, tmp_path / "requests.tsv")
+    reconstruction = tmp_path / "reconstruction.json"
+    assert main([*_archive_args(tmp_path, output=reconstruction.name), "--cache-only"]) == 0
+    generation = _read(manifest_path(reconstruction))["acquisition"]
+    assert generation["id"] != json.loads(original)["acquisition"]["id"]
+    assert reconstruction.read_bytes() == data
+
+    changed_payload = _read(changed)
+    changed_payload["payload"]["hourly"]["us_aqi"][0] = 150
+    write_snapshot(changed, changed_payload)
+    assert main([*args, "--cache-only"]) == 1
+    revised = tmp_path / "revised.json"
+    assert main([*_archive_args(tmp_path, output=revised.name), "--cache-only"]) == 0
+    revised_acquisition = _read(manifest_path(revised))["acquisition"]
+    assert revised_acquisition["id"] != generation["id"]
+    assert revised_acquisition["dataset_sha256"] != generation["dataset_sha256"]
+    assert (history.read_bytes(), sidecar.read_bytes()) == (data, original)
+
+
+def _complete_fixture(source, window, *args, **kwargs):
+    return _complete_payload(source, window)
+
+
+def test_legacy_checkpoint_without_receipt_time_remains_unknown(tmp_path, monkeypatch):
+    monkeypatch.setattr(backfill, "fetch_hourly", _complete_fixture)
+    assert main(_archive_args(tmp_path)) == 0
+    path = next((tmp_path / "checkpoints" / AQI.name).glob("*.json"))
+    cached = _read(path)
+    del cached["retrieved_at_utc"]
+    write_snapshot(path, cached)
+    restored = tmp_path / "restored.json"
+    assert main([*_archive_args(tmp_path, output=restored.name), "--cache-only"]) == 0
+    sidecar = manifest_path(restored)
+    assert load_archive(restored, sidecar)[2] is None
+    assert _read(sidecar)["acquisition"]["timing_evidence"] == "unknown_checkpoint_receipts"
+
+
+def test_consumer_rejects_invalid_archive_bindings(tmp_path, monkeypatch):
+    monkeypatch.setattr(backfill, "fetch_hourly", _complete_fixture)
+    assert main(_archive_args(tmp_path)) == 0
+    history = tmp_path / "archive.json"
+    metadata = _read(manifest_path(history))
+    sidecar = tmp_path / "altered.json"
+    original = metadata["acquisition"]
+    first, *rest = original["checkpoints"]
+    for changes in (
+        {"completed_at_utc": "2026-12-10T01:00:00Z"},
+        {"id": "wrong"},
+        {"checkpoints": []},
+        {"checkpoints": [{**first, "sha256": "?"}, *rest]},
+        {"version": -1},
+    ):
+        write_snapshot(sidecar, {**metadata, "acquisition": {**original, **changes}})
+        with pytest.raises(ValueError, match="archive"):
+            load_archive(history, sidecar)
+    write_snapshot(sidecar, {})
+    with pytest.raises(ValueError, match="differs from"):
+        load_archive(history, sidecar)
+
+
+def test_failed_download_preserves_published_archive_and_manifest(tmp_path, monkeypatch):
+    monkeypatch.setattr(backfill, "fetch_hourly", _complete_fixture)
+    args = _archive_args(tmp_path)
+    assert main(args) == 0
+    history = tmp_path / "archive.json"
+    sidecar = manifest_path(history)
+    published = history.read_bytes(), sidecar.read_bytes()
+    path = next((tmp_path / "checkpoints" / AQI.name).glob("*.json"))
+    path.rename(path.with_suffix(".saved"))
+
+    def fail(*args, **kwargs):
+        raise OSError("injected provider outage")
+
+    monkeypatch.setattr(backfill, "fetch_hourly", fail)
+    assert main(args) == 1
+    assert (history.read_bytes(), sidecar.read_bytes()) == published
+    assert len(load_archive(history, sidecar)[0]["records"]) == 24
 
 
 def test_cache_only_refuses_to_download_missing_chunk(tmp_path, monkeypatch):

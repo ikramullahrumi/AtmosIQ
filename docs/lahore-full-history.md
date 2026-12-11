@@ -44,12 +44,15 @@ For a future issue-time audit, preserve model initialization, valid time, and ac
 
 ## Reproduce the local outputs
 
-Use the existing Python environment with `.[dev,analysis]` installed. The live command reuses successful checkpoints on a restart. Use the cache-only command to verify the same inputs without provider requests.
+Use `.[dev,analysis]` and a local filesystem that supports hard links. A backfill reuses existing checkpoints on restart and writes a provenance manifest beside its dataset. Use a separate output for each changed dataset or checkpoint generation. To replay the frozen Lahore checkpoints without requests, write the reconstruction and EDA outputs to new paths.
 
 ```powershell
-python -m atmosiq.cli backfill --start 2024-12-01 --end 2026-11-30 --checkpoint-dir artifacts/lahore-full/checkpoints --output artifacts/lahore-full/dataset.json --request-log artifacts/lahore-full/requests.tsv
-python -m atmosiq.cli backfill --start 2024-12-01 --end 2026-11-30 --checkpoint-dir artifacts/lahore-full/checkpoints --cache-only --output artifacts/lahore-full/dataset-replay.json
-python -m atmosiq.audit --history artifacts/lahore-full/dataset.json --checkpoints artifacts/lahore-full/checkpoints --request-log artifacts/lahore-full/requests.tsv --evidence artifacts/lahore-full/availability-probes.json --aqi-components artifacts/lahore-full/aqi-components.json --output artifacts/lahore-full/audit
+python -m atmosiq.cli backfill --start 2024-12-01 --end 2026-11-30 --checkpoint-dir artifacts/lahore-full/checkpoints --cache-only --output artifacts/lahore-reconstruction/dataset.json --request-log artifacts/lahore-reconstruction/requests.tsv
+python -m atmosiq.audit --history artifacts/lahore-reconstruction/dataset.json --checkpoints artifacts/lahore-full/checkpoints --request-log artifacts/lahore-reconstruction/requests.tsv --evidence artifacts/lahore-full/availability-probes.json --aqi-components artifacts/lahore-full/aqi-components.json --output artifacts/lahore-reconstruction/audit
 ```
+
+The manifest binds the dataset checksum, requested coverage, coverage status, and each source request and checkpoint checksum to an acquisition ID. When every receipt time is known, acquisition completes at the latest checkpoint receipt. Assembly and later runs leave that cutoff unchanged. The optional request log records downloads and reuse separately for acquisition, resumption, reconstruction, replay, and verification. A failed run can leave reusable checkpoints or a dataset awaiting its manifest. Existing published evidence remains intact. Consumers require a matching manifest.
+
+The original Lahore manifest remains usable for research. It attests to one successful request-bearing run for the frozen archive, ending at `2026-12-09T09:54:39.476309+00:00`. Readers ignore zero-request legacy runs and leave ambiguous evidence unresolved. A new reconstruction from the original checkpoints has six unknown receipt times, so its versioned manifest leaves completion unknown. Keep using the original manifest with the checksum-matched archive to reproduce the existing benchmarks. Acquisition evidence describes what was received, and provider publication times and retrospective proxy eligibility remain unchanged.
 
 The evidence inputs are local. `availability-probes.json` records the January 15, 2025 and July 15, 2026 GFS Seamless requests and the January 15, 2025 ECMWF IFS request, all for 00:00 UTC at the configured Lahore coordinates. `aqi-components.json` is the global CAMS response for May 22–23, 2025 UTC with `us_aqi` and its six US pollutant sub-indices. The options are optional for basic EDA. The audit generates `manifest.json`, `report.json`, `report.md`, and figures in PNG and SVG. Data, checkpoints, request traces, and generated outputs stay under ignored `artifacts/`.
