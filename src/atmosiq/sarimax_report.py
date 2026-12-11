@@ -13,6 +13,7 @@ import numpy as np
 
 from atmosiq.analysis import timestamp
 from atmosiq.baselines import POLICY_VERSION, issue_hours, proxy_targets
+from atmosiq.benchmarks import archive_reference, publish, resolve, stage_at
 from atmosiq.evaluation import DIRECTION, RAIN, ForecastKey, aggregate_horizons, evaluate_group
 from atmosiq.ingestion.backfill import RAIN_EVENT_MM
 from atmosiq.ingestion.hourly import utc_key
@@ -44,6 +45,8 @@ SCREEN_HOURS = 7 * 24
 PILOT = ("us_aqi", PRECIPITATION, WIND_SIN)
 BUDGET_SECONDS = 30 * 60
 MODELS = ("sarimax", "climatology", "persistence")
+PARITY_RTOL = 1e-9
+PARITY_ATOL = 1e-11
 
 
 def research_inputs(snapshot: dict, acquired) -> tuple[dict, dict]:
@@ -274,11 +277,65 @@ def score_validation(targets: dict, values: dict, changes: dict, baseline_rows, 
     return outputs
 
 
+def write_validation(
+    stage,
+    config,
+    matrix,
+    models,
+    findings,
+    runtime,
+    validation,
+    calendar,
+    targets,
+    comparison,
+    start,
+):
+    path = stage / "model.json"
+    write_snapshot(path, {"config": config, "eligibility": matrix, "models": models})
+    loaded = json.loads(path.read_text(encoding="utf-8"))["models"]
+    started = perf_counter()
+    values, changes = validation_predictions(loaded, validation, calendar)
+    expected, expected_changes = validation_predictions(models, validation, calendar)
+    for output in OUTPUTS:
+        np.testing.assert_allclose(
+            values[output], expected[output], rtol=PARITY_RTOL, atol=PARITY_ATOL, equal_nan=True
+        )
+    for channel in changes:
+        np.testing.assert_array_equal(changes[channel], expected_changes[channel])
+    runtime["validation_filter_seconds"] = perf_counter() - started
+    started = perf_counter()
+    with (
+        comparison.rows() as baseline_rows,
+        gzip.open(
+            stage / "validation-predictions.csv.gz", "wt", encoding="utf-8", newline=""
+        ) as forecasts,
+    ):
+        scores = score_validation(
+            targets, values, changes, baseline_rows, csv.writer(forecasts, lineterminator="\n")
+        )
+    runtime["validation_scoring_seconds"] = perf_counter() - started
+    runtime["elapsed_seconds"] = perf_counter() - start
+    write_snapshot(
+        stage / "validation.json",
+        {
+            "config": config,
+            "eligibility": matrix,
+            "diagnostics": findings,
+            "runtime": runtime,
+            "model_artifact_bytes": path.stat().st_size,
+            "reloaded_model_verified_origins_per_output": len(values[RAIN]),
+            "reload_parity": {"rtol": PARITY_RTOL, "atol": PARITY_ATOL},
+            "validation": scores,
+        },
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--history", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--baselines", type=Path, default=Path("artifacts/baselines"))
+    parser.add_argument("--baseline-id", help="pin a verified baseline generation")
     parser.add_argument("--output-dir", type=Path, default=Path("artifacts/sarimax"))
     args = parser.parse_args(argv)
     start = perf_counter()
@@ -293,20 +350,13 @@ def main(argv: list[str] | None = None) -> int:
         snapshot, digest, acquired = load_archive(args.history, args.manifest)
         if acquired is None:
             raise ValueError("archive manifest needs a completed acquisition")
-        baseline = json.loads((args.baselines / "validation.json").read_text(encoding="utf-8"))[
-            "config"
-        ]
+        archive = archive_reference(args.manifest, digest, acquired)
+        baseline = resolve(args.baselines, "baselines", expected_id=args.baseline_id)
         splits = {
             split.name: {"start_utc": utc_key(split.start), "end_exclusive_utc": utc_key(split.end)}
             for split in SPLITS
         }
-        if (
-            baseline["dataset_sha256"],
-            baseline["policy_version"],
-            baseline["splits"],
-            baseline["track"],
-        ) != (digest, POLICY_VERSION, splits, "retrospective"):
-            raise ValueError("saved baseline archive, policy, split or track does not match")
+        baseline.check(archive, splits)
         targets, matrix = research_inputs(snapshot, acquired)
         train, validation = proxy_series(targets, TRAIN), proxy_series(targets, VALIDATION)
         train_exog = fourier(TRAIN.start, (TRAIN.end - TRAIN.start) // HOUR)
@@ -329,48 +379,25 @@ def main(argv: list[str] | None = None) -> int:
                 package: version(package) for package in ("statsmodels", "numpy", "scipy", "pandas")
             },
         }
-        path = output / "model.json"
-        write_snapshot(path, {"config": config, "eligibility": matrix, "models": models})
-        loaded = json.loads(path.read_text(encoding="utf-8"))["models"]
-        started = perf_counter()
-        values, changes = validation_predictions(loaded, validation, val_exog)
-        sample = {name: series[: 48 + STEPS] for name, series in validation.items()}
-        expected, _ = validation_predictions(models, sample, val_exog[: 48 + 2 * STEPS])
-        for name in OUTPUTS:
-            np.testing.assert_allclose(values[name][:48], expected[name][:48], equal_nan=True)
-        runtime["validation_filter_seconds"] = perf_counter() - started
-        started = perf_counter()
-        with gzip.open(
-            args.baselines / "validation-predictions.csv.gz", "rt", encoding="utf-8", newline=""
-        ) as baseline_file:
-            with gzip.open(
-                output / "validation-predictions.csv.gz", "wt", encoding="utf-8", newline=""
-            ) as forecasts:
-                scores = score_validation(
-                    targets,
-                    values,
-                    changes,
-                    csv.DictReader(baseline_file),
-                    csv.writer(forecasts, lineterminator="\n"),
-                )
-        runtime["validation_scoring_seconds"] = perf_counter() - started
-        runtime["elapsed_seconds"] = perf_counter() - start
-        write_snapshot(
-            output / "validation.json",
-            {
-                "config": config,
-                "eligibility": matrix,
-                "diagnostics": findings,
-                "runtime": runtime,
-                "model_artifact_bytes": path.stat().st_size,
-                "reloaded_model_verified_origins_per_output": 48,
-                "validation": scores,
-            },
-        )
+        with stage_at(output) as stage:
+            write_validation(
+                stage,
+                config,
+                matrix,
+                models,
+                findings,
+                runtime,
+                validation,
+                val_exog,
+                targets,
+                baseline,
+                start,
+            )
+            identity = publish(output, stage, "sarimax", archive, comparison=baseline)
     except (KeyError, OSError, ValueError, AssertionError) as error:
         print(f"AtmosIQ SARIMAX report failed: {error}", file=sys.stderr)
         return 1
-    print(f"Wrote model and retrospective validation to {output}")
+    print(f"Published SARIMAX generation {identity} to {output}")
     return 0
 
 

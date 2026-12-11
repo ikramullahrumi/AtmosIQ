@@ -50,7 +50,7 @@ SARIMAX RMSE on wet precipitation keys was 1.251 mm versus 1.212 mm for climatol
 
 ## Reproduce
 
-Use Python 3.13 with the `forecast` extra and the existing frozen archive and validation baseline artifacts. The benchmark used one BLAS thread. This command fits and evaluates offline.
+Use Python 3.13 with the `forecast` extra, the frozen archive and a [verified baseline generation](benchmark-artifacts.md). The benchmark used one BLAS thread. This command fits and evaluates offline. To use the preserved baseline artifacts, adopt them first and pass the adoption directory to `--baselines`.
 
 ```powershell
 $env:OPENBLAS_NUM_THREADS = '1'
@@ -61,4 +61,4 @@ $env:OMP_NUM_THREADS = '1'
     --baselines artifacts/baselines --output-dir artifacts/sarimax
 ```
 
-The ignored output directory contains `model.json`, `validation.json` and `validation-predictions.csv.gz`. The JSON model stores parameters, state and covariance, deterministic regressor configuration, transformations, the archive checksum, source eligibility, and dependency versions. Reloading the artifact reproduces forecasts and keeps the model ready for later registry packaging. The validation report includes diagnostic results, fit warnings, convergence and iteration counts, timing and artifact size. This advances R08–R13, R37, R39 and R44. Hosted training, registry registration and production scheduling remain pending.
+The published generation contains `model.json`, `validation.json` and `validation-predictions.csv.gz`. The JSON model stores parameters, state and covariance, deterministic regressor configuration, transformations, the archive checksum, source eligibility, and dependency versions. New runs compare reloaded and in-memory forecasts across all validation origins and horizons. The validation report includes diagnostic results, fit warnings, convergence and iteration counts, timing and artifact size. This advances R08–R13, R37, R39 and R44. Hosted training, registry registration and production scheduling remain pending.
