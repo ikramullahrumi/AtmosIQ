@@ -13,6 +13,7 @@ requires-python = ">=3.13"
 dev = ["pytest==8.4.2", "ruff==0.11.13"]
 analysis = ["matplotlib==3.10.8"]
 forecast = ["statsmodels==0.15.0"]
+forest = ["scikit-learn==1.10.0", "joblib==1.5.3", "psutil==7.2.2"]
 store = ["hopsworks[python]==5.2.1"]
 
 [project.scripts]

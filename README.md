@@ -9,7 +9,7 @@ Use Python 3.13. On Windows PowerShell:
 
 ```powershell
 python -m venv .venv
-\.venv\Scripts\python.exe -m pip install -e '.[dev,forecast]'
+\.venv\Scripts\python.exe -m pip install -e '.[dev,forecast,forest]'
 \.venv\Scripts\python.exe -m ruff check .
 \.venv\Scripts\python.exe -m pytest
 ```
@@ -53,5 +53,7 @@ The [forecasting data foundation](docs/forecasting-data.md) documents the hourly
 The [baseline forecasting report](docs/baseline-forecasting.md) documents the historical proxy policy and reproduces validation for climatology and same-hour-yesterday persistence.
 
 The [SARIMAX report](docs/sarimax-forecasting.md) documents the statistical models and reproduces their rolling-origin validation against both baselines.
+
+The [Random Forest report](docs/random-forest-forecasting.md) documents the pooled machine learning models, the architecture pilot and their paired validation against the saved benchmarks.
 
 See the [requirements](docs/requirements.md) and [project progress tracker](docs/project-progress.md) for implementation status, provider coverage, and the next milestone.
