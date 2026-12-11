@@ -168,6 +168,17 @@ def feature_row(
     records: list[Record], hour: datetime, cutoff: datetime, *, track: Track = "verified"
 ) -> dict:
     """Compute a feature row with a fixed issue cutoff shared by all of its windows."""
+    return _feature_row(records, hour, cutoff, track, frozen_archive=False)
+
+
+def archive_feature_row(records: list[Record], hour: datetime) -> dict:
+    """Replay frozen proxy values by valid time with unknown publication availability."""
+    return _feature_row(records, hour, hour, "retrospective", frozen_archive=True)
+
+
+def _feature_row(
+    records: list[Record], hour: datetime, cutoff: datetime, track: Track, *, frozen_archive: bool
+) -> dict:
     if hour != utc_hour(hour) or utc_hour(cutoff) != hour:
         raise ValueError("issue cutoff must be within its UTC reference hour")
     if track not in ("verified", "assumed", "retrospective"):
@@ -178,16 +189,22 @@ def feature_row(
     for record in records:
         if record.field not in METRICS or not hour - 26 * HOUR <= record.valid_at <= hour:
             continue
-        eligibility = record.eligibility(cutoff, track)
+        if frozen_archive and record.valid_at != utc_hour(record.valid_at):
+            raise ValueError("archive record valid time must be an exact hour")
+        eligibility = "retrospective" if frozen_archive else record.eligibility(cutoff, track)
         if eligibility is None:
             continue
         key = (record.field, record.valid_at)
         rank = (
-            eligibility == "verified",
-            record.available_at,
-            record.acquired_at or record.available_at,
-            record.source,
-            record.evidence_ref,
+            ()
+            if frozen_archive
+            else (
+                eligibility == "verified",
+                record.available_at,
+                record.acquired_at or record.available_at,
+                record.source,
+                record.evidence_ref,
+            )
         )
         if key in selected and rank == selected[key][0] and record != selected[key][1]:
             valid = utc_key(record.valid_at)
