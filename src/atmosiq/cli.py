@@ -12,7 +12,6 @@ from pathlib import Path
 
 from atmosiq.analysis import timestamp
 from atmosiq.config import DEFAULT_OUTPUT, DEFAULT_TIMEOUT_SECONDS
-from atmosiq.features import captured_records, feature_row
 from atmosiq.ingestion.backfill import collect_history
 from atmosiq.ingestion.hourly import UtcWindow
 from atmosiq.ingestion.operational import collect_hour
@@ -81,15 +80,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "collect":
             issue = collect_hour(
                 args.output_dir, scheduled=args.scheduled_hour, timeout=_http_timeout()
-            )
-            scheduled = timestamp(issue["scheduled_hour_utc"])
-            features = feature_row(
-                captured_records(args.output_dir),
-                timestamp(issue["issue_hour_utc"]),
-                timestamp(issue["issued_at_utc"]),
-            )
-            write_snapshot(
-                args.output_dir / scheduled.strftime("%Y%m%dT%HZ") / "features.json", features
             )
             print(
                 f"Lahore issue {issue['issue_hour_utc']} recorded at {issue['issued_at_utc']} "

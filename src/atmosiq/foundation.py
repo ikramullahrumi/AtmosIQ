@@ -11,6 +11,7 @@ from atmosiq.analysis import compare_pm25, compare_station, timestamp
 from atmosiq.feature_store import FEATURES, RAW, feature_record, hosted_smoke, raw_at_issue
 from atmosiq.features import LOCAL_TIME, captured_records, feature_row
 from atmosiq.ingestion.hourly import UtcWindow
+from atmosiq.ingestion.operational import read_issue
 from atmosiq.ingestion.providers.historical_sources import AQI, UV, WEATHER
 from atmosiq.ingestion.storage import write_snapshot
 from atmosiq.targets import (
@@ -69,12 +70,18 @@ def _eligibility(history: dict, captures: list[dict]) -> dict:
     }
 
 
-def _capture_report(captures: Path, output: Path) -> tuple[list[dict], list[Path]]:
-    records = captured_records(captures)
-    paths = sorted(captures.glob("*/issue.json"))
+def _capture_report(
+    captures: Path, output: Path, *, include_legacy: bool = False
+) -> tuple[list[dict], list[Path]]:
+    records = captured_records(captures, include_legacy=include_legacy)
+    paths = []
     rows = []
-    for path in paths:
-        issue = _read(path)
+    for path in sorted(captures.glob("*/issue.json")):
+        saved = read_issue(path, include_legacy=include_legacy)
+        if saved is None:
+            continue
+        issue, _ = saved
+        paths.append(path)
         rows.append(
             feature_row(
                 records, timestamp(issue["issue_hour_utc"]), timestamp(issue["issued_at_utc"])
@@ -131,6 +138,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--history", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--captures", type=Path, default=Path("artifacts/lahore-live"))
+    parser.add_argument(
+        "--include-legacy-captures", action="store_true", help="replay pilot issues"
+    )
     parser.add_argument("--output-dir", type=Path, default=Path("artifacts/forecasting-data"))
     parser.add_argument("--stations", type=Path, help="local OpenAQ measurement exports")
     parser.add_argument("--station-start", type=date.fromisoformat, default=date(2026, 10, 5))
@@ -148,7 +158,9 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("report directory must be separate from the historical inputs")
         history, _, known_by = load_archive(args.history, args.manifest)
         labels = historical_labels(history, known_by=known_by)
-        captures, issues = _capture_report(args.captures, args.output_dir)
+        captures, issues = _capture_report(
+            args.captures, args.output_dir, include_legacy=args.include_legacy_captures
+        )
         first = SPLITS[0].start
         write_snapshot(args.output_dir / "calendar-features.json", feature_row([], first, first))
         write_snapshot(
@@ -173,7 +185,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.hosted_smoke:
             if not issues:
                 raise ValueError("hosted smoke test needs a completed operational capture")
-            result = hosted_smoke(raw_at_issue(issues[-1]), [feature_record(captures[-1])])
+            result = hosted_smoke(
+                raw_at_issue(issues[-1], include_legacy=args.include_legacy_captures),
+                [feature_record(captures[-1])],
+            )
             write_snapshot(args.output_dir / "hosted-readback.json", {"groups": result})
     except (OSError, ValueError) as error:
         print(f"AtmosIQ foundation failed: {error}", file=sys.stderr)

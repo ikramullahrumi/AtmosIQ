@@ -1,6 +1,5 @@
 """Versioned offline Feature Store contracts and a small readback check."""
 
-import json
 import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -8,6 +7,7 @@ from pathlib import Path
 
 from atmosiq.analysis import timestamp
 from atmosiq.features import CITY, feature_row
+from atmosiq.ingestion.operational import read_issue
 
 
 @dataclass(frozen=True)
@@ -85,15 +85,14 @@ def feature_record(row: dict) -> dict:
     }
 
 
-def raw_at_issue(issue_path: Path) -> list[dict]:
-    issue = json.loads(issue_path.read_text(encoding="utf-8"))
+def raw_at_issue(issue_path: Path, *, include_legacy: bool = False) -> list[dict]:
+    saved = read_issue(issue_path, include_legacy=include_legacy)
+    if saved is None:
+        return []
+    issue, snapshots = saved
     rows = []
-    for source, entry in issue["sources"].items():
-        if entry["file"] != f"{source}.json" or Path(entry["file"]).name != entry["file"]:
-            raise ValueError("invalid source checkpoint identity")
-        snapshot = json.loads((issue_path.parent / entry["file"]).read_text(encoding="utf-8"))
-        if snapshot["source"] != source:
-            raise ValueError("source checkpoint does not match its issue manifest")
+    for snapshot in snapshots:
+        source = snapshot["source"]
         provenance = snapshot["provenance"]
         for record in snapshot["records"]:
             if record["timestamp_utc"] != issue["issue_hour_utc"]:

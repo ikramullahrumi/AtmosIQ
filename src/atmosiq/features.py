@@ -1,6 +1,5 @@
 """Build Lahore features using only records available at each issue cutoff."""
 
-import json
 from calendar import isleap
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -13,7 +12,7 @@ from typing import Literal
 from atmosiq.analysis import CALM_WIND_LIMIT, FIELDS, timestamp
 from atmosiq.config import LAHORE_TIMEZONE
 from atmosiq.ingestion.hourly import utc_key
-from atmosiq.ingestion.operational import HOUR, utc_hour
+from atmosiq.ingestion.operational import HOUR, LIVE_AQI, LIVE_WEATHER, read_issue, utc_hour
 
 CITY = "lahore"
 LOCAL_TIME = timezone(timedelta(hours=5), LAHORE_TIMEZONE)
@@ -92,47 +91,59 @@ def physical_value(field: str, value: float | None) -> float | None:
     return value
 
 
-def captured_records(root: Path) -> list[Record]:
-    """Read completed captures, retaining revisions and their individual evidence."""
+def capture_records(source: dict, issued: datetime, path: Path) -> list[Record]:
+    acquired = timestamp(source["acquired_at_utc"])
+    available = timestamp(source["available_at_utc"])
+    run = timestamp(source["provider_run_utc"]) if source["provider_run_utc"] else None
+    records = []
+    for item in source["records"]:
+        valid = timestamp(item["timestamp_utc"])
+        records.extend(
+            Record(
+                field,
+                item[field],
+                valid,
+                source["source"],
+                source["provenance"]["record_type"],
+                acquired,
+                available,
+                run,
+                "acquisition",
+                path.as_posix(),
+                issued,
+            )
+            for field in METRICS
+            if field in item
+        )
+    return records
+
+
+def captured_records(root: Path, *, include_legacy: bool = False) -> list[Record]:
+    """Read published captures, retaining their revisions and acquisition evidence."""
     records = []
     for issue_file in sorted(root.glob("*/issue.json")):
-        issue = json.loads(issue_file.read_text(encoding="utf-8"))
+        saved = read_issue(issue_file, include_legacy=include_legacy)
+        if saved is None:
+            continue
+        issue, sources = saved
         issued = timestamp(issue["issued_at_utc"])
-        for name, info in issue["sources"].items():
-            if info["file"] != f"{name}.json" or Path(info["file"]).name != info["file"]:
-                raise ValueError("invalid source checkpoint identity")
-            path = issue_file.parent / info["file"]
-            source = json.loads(path.read_text(encoding="utf-8"))
-            if source["source"] != name:
-                raise ValueError("source checkpoint does not match its issue manifest")
-            acquired = timestamp(source["acquired_at_utc"])
-            available = timestamp(source["available_at_utc"])
-            if (
-                acquired != timestamp(info["acquired_at_utc"])
-                or not acquired <= available <= issued
-            ):
-                raise ValueError("source timing differs from its completed issue")
-            run = timestamp(source["provider_run_utc"]) if source["provider_run_utc"] else None
-            for item in source["records"]:
-                valid = timestamp(item["timestamp_utc"])
-                records.extend(
-                    Record(
-                        field,
-                        item[field],
-                        valid,
-                        source["source"],
-                        source["provenance"]["record_type"],
-                        acquired,
-                        available,
-                        run,
-                        "acquisition",
-                        path.as_posix(),
-                        issued,
-                    )
-                    for field in METRICS
-                    if field in item
-                )
+        directory = issue_file.parent
+        if issue["schema_version"] == 2:
+            directory = directory / "attempts" / issue["attempt"]
+        for source in sources:
+            records.extend(capture_records(source, issued, directory / f"{source['source']}.json"))
     return records
+
+
+def _capture_identity(record: Record) -> tuple:
+    return (
+        record.source,
+        record.evidence_ref,
+        record.acquired_at,
+        record.available_at,
+        record.provider_run,
+        record.published_issue_at,
+    )
 
 
 def _calendar(hour: datetime) -> dict:
@@ -186,6 +197,8 @@ def _feature_row(
     hour = utc_hour(hour)
     # Allow enough earlier history to impute the oldest lag without extending the window.
     selected = {}
+    conflicts = set()
+    bearings = {}
     for record in records:
         if record.field not in METRICS or not hour - 26 * HOUR <= record.valid_at <= hour:
             continue
@@ -194,27 +207,42 @@ def _feature_row(
         eligibility = "retrospective" if frozen_archive else record.eligibility(cutoff, track)
         if eligibility is None:
             continue
+        if not frozen_archive and record.field == "wind_direction_10m":
+            key = (record.valid_at, _capture_identity(record))
+            if key in bearings and record != bearings[key][0]:
+                raise ValueError(f"conflicting wind bearing at {utc_key(record.valid_at)}")
+            bearings[key] = (record, eligibility)
+            continue
         key = (record.field, record.valid_at)
         rank = (
             ()
             if frozen_archive
             else (
                 eligibility == "verified",
+                record.source == (LIVE_AQI.name if record.field == "us_aqi" else LIVE_WEATHER.name),
                 record.available_at,
                 record.acquired_at or record.available_at,
-                record.source,
-                record.evidence_ref,
+                record.provider_run or datetime.min.replace(tzinfo=UTC),
             )
         )
-        if key in selected and rank == selected[key][0] and record != selected[key][1]:
-            valid = utc_key(record.valid_at)
-            raise ValueError(f"conflicting revision for {record.field} at {valid}")
-        if key not in selected or rank > selected[key][0]:
+        previous = selected.get(key)
+        if previous is None or rank > previous[0]:
             selected[key] = (rank, record, eligibility)
+            conflicts.discard(key)
+        elif rank == previous[0] and record != previous[1]:
+            conflicts.add(key)
+    if conflicts:
+        field, valid = min(conflicts)
+        raise ValueError(f"conflicting revision for {field} at {utc_key(valid)}")
 
     def point(field: str, valid: datetime) -> tuple[float | None, int | None, str, str | None]:
         for age in range(CARRY_LIMIT_HOURS.get(field, 0) + 1):
             current = selected.get((field, valid - age * HOUR))
+            if field == "wind_direction_10m" and not frozen_archive:
+                speed = selected.get(("wind_speed_10m", valid))
+                pair = bearings.get((valid, _capture_identity(speed[1]))) if speed else None
+                if pair is not None:
+                    current = (None, *pair)
             if current is None:
                 continue
             _, record, evidence = current
