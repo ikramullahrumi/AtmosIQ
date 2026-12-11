@@ -3,14 +3,12 @@
 import argparse
 import csv
 import gzip
-import json
 import sys
 from dataclasses import replace
 from hashlib import file_digest
 from importlib.metadata import version
 from io import BytesIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import joblib
@@ -18,6 +16,7 @@ import numpy as np
 
 from atmosiq.analysis import timestamp
 from atmosiq.baselines import POLICY_VERSION, proxy_targets
+from atmosiq.benchmarks import archive_reference, publish, resolve, stage_at
 from atmosiq.evaluation import DIRECTION, RAIN, angular_error
 from atmosiq.forest_evaluation import score_validation
 from atmosiq.forest_features import build_grid
@@ -335,18 +334,9 @@ def run(args, memory: PeakMemory) -> None:
         split.name: {"start_utc": utc_key(split.start), "end_exclusive_utc": utc_key(split.end)}
         for split in SPLITS
     }
-    benchmark_path = args.benchmarks / "validation-predictions.csv.gz"
-    benchmark = json.loads((args.benchmarks / "validation.json").read_text(encoding="utf-8"))[
-        "config"
-    ]
-    if (
-        benchmark["dataset_sha256"],
-        benchmark["policy_version"],
-        benchmark["splits"],
-        benchmark["track"],
-        benchmark["final_test"],
-    ) != (digest, POLICY_VERSION, splits, "retrospective", "sealed"):
-        raise ValueError("saved benchmark archive, policy, split or track does not match")
+    provenance = archive_reference(args.manifest, digest, acquired)
+    benchmark = resolve(args.benchmarks, "sarimax", expected_id=args.benchmark_id)
+    benchmark.check(provenance, splits)
     archive = development_snapshot(snapshot)
     targets, eligibility = proxy_targets(archive, acquired, acquired)
     grid = build_grid(archive, targets, TRAIN.start, VALIDATION.end)
@@ -361,7 +351,7 @@ def run(args, memory: PeakMemory) -> None:
         "seed": SEED,
         "dataset_sha256": digest,
         "archive_acquired_by_utc": acquired.isoformat(),
-        "benchmark_predictions_sha256": _digest(benchmark_path),
+        "benchmark_predictions_sha256": benchmark.reference["predictions_sha256"],
         "policy_version": POLICY_VERSION,
         "track": "retrospective",
         "final_test": "sealed",
@@ -380,9 +370,7 @@ def run(args, memory: PeakMemory) -> None:
             for package in ("numpy", "scipy", "scikit-learn", "joblib", "psutil")
         },
     }
-    output.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=output) as directory:
-        stage = Path(directory)
+    with stage_at(output) as stage:
         model_path = stage / "model.joblib"
         joblib.dump(
             {"config": config, "schema": grid.schema, "models": models}, model_path, compress=3
@@ -390,14 +378,21 @@ def run(args, memory: PeakMemory) -> None:
         # Only reload the artifact just written by this process.
         loaded = joblib.load(model_path)
         values, adjustments, rain = predict_validation(grid, keys, loaded["models"], night)
-        expected, _, _ = predict_validation(grid, keys, models, night)
+        expected, expected_adjustments, expected_rain = predict_validation(
+            grid, keys, models, night
+        )
         for name in OUTPUTS:
             np.testing.assert_allclose(
                 values[name], expected[name], rtol=1e-10, atol=1e-12, equal_nan=True
             )
-        del expected, models, loaded
+            np.testing.assert_array_equal(adjustments[name], expected_adjustments[name])
+        for name, variant in rain.items():
+            np.testing.assert_allclose(
+                variant, expected_rain[name], rtol=1e-10, atol=1e-12, equal_nan=True
+            )
+        del expected, expected_adjustments, expected_rain, models, loaded
         scoring_start = perf_counter()
-        with gzip.open(benchmark_path, "rt", encoding="utf-8", newline="") as baseline:
+        with benchmark.rows() as baseline_rows:
             forecasts = stage / "validation-predictions.csv.gz"
             with gzip.open(forecasts, "wt", encoding="utf-8", newline="") as predictions:
                 scores = score_validation(
@@ -406,7 +401,7 @@ def run(args, memory: PeakMemory) -> None:
                     values,
                     adjustments,
                     rain,
-                    csv.DictReader(baseline),
+                    baseline_rows,
                     csv.writer(predictions, lineterminator="\n"),
                 )
         memory.update()
@@ -419,6 +414,7 @@ def run(args, memory: PeakMemory) -> None:
                 "training": training,
                 "validation": scores,
                 "reloaded_keys": len(keys) * len(OUTPUTS),
+                "reload_parity": {"rtol": 1e-10, "atol": 1e-12},
                 "runtime": {
                     "feature_seconds": feature_seconds,
                     "fit_count": len(log.entries),
@@ -435,9 +431,8 @@ def run(args, memory: PeakMemory) -> None:
                 },
             },
         )
-        for name in ("model.joblib", "validation-predictions.csv.gz", "validation.json"):
-            (stage / name).replace(output / name)
-    print(f"Wrote Random Forests and retrospective validation to {output}", flush=True)
+        identity = publish(output, stage, "random_forest", provenance, comparison=benchmark)
+    print(f"Published Random Forest generation {identity} to {output}", flush=True)
 
 
 def main(argv=None) -> int:
@@ -445,6 +440,7 @@ def main(argv=None) -> int:
     parser.add_argument("--history", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--benchmarks", type=Path, default=Path("artifacts/sarimax"))
+    parser.add_argument("--benchmark-id", help="pin a verified SARIMAX generation")
     parser.add_argument("--output-dir", type=Path, default=Path("artifacts/random-forest"))
     parser.add_argument(
         "--rows", type=int, default=PRIMARY_ROWS, help="pooled upper limit per output"

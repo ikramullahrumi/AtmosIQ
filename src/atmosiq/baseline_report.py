@@ -20,6 +20,7 @@ from atmosiq.baselines import (
     proxy_counts,
     proxy_targets,
 )
+from atmosiq.benchmarks import archive_reference, publish, stage_at
 from atmosiq.evaluation import (
     AGGREGATION,
     DIRECTION,
@@ -192,30 +193,34 @@ def main(argv: list[str] | None = None) -> int:
                 "direction_output": DIRECTION,
             },
         }
-        output.mkdir(parents=True, exist_ok=True)
-        scores = _run_validation(output / "validation-predictions.csv.gz", targets, fit)
-        if args.plot:
-            plot_validation(scores, matrix, output / "validation.png")
-        write_snapshot(output / "climatology.json", {"config": config, **fit.snapshot()})
-        write_snapshot(
-            output / "validation.json",
-            {
-                "config": config,
-                "eligibility": matrix,
-                "source_provenance": snapshot["source_provenance"],
-                "tracks": {
-                    "retrospective": "reported against frozen archive proxies",
-                    "assumed": "unscored; historical predictor timing assumptions lack evidence",
-                    "verified": "unscored; prospective evidence and references are limited",
+        archive = archive_reference(args.manifest, digest, acquired)
+        with stage_at(output) as stage:
+            scores = _run_validation(stage / "validation-predictions.csv.gz", targets, fit)
+            if args.plot:
+                plot_validation(scores, matrix, stage / "validation.png")
+            write_snapshot(stage / "climatology.json", {"config": config, **fit.snapshot()})
+            write_snapshot(
+                stage / "validation.json",
+                {
+                    "config": config,
+                    "eligibility": matrix,
+                    "source_provenance": snapshot["source_provenance"],
+                    "tracks": {
+                        "retrospective": "reported against frozen archive proxies",
+                        "assumed": (
+                            "unscored; historical predictor timing assumptions lack evidence"
+                        ),
+                        "verified": "unscored; prospective evidence and references are limited",
+                    },
+                    "partitions": counts,
+                    "validation": scores,
                 },
-                "partitions": counts,
-                "validation": scores,
-            },
-        )
+            )
+            identity = publish(output, stage, "baselines", archive)
     except (KeyError, OSError, ValueError) as error:
         print(f"AtmosIQ baseline report failed: {error}", file=sys.stderr)
         return 1
-    print(f"Wrote retrospective validation and held-out counts to {output}")
+    print(f"Published baseline generation {identity} to {output}")
     return 0
 
 
