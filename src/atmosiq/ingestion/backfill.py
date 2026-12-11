@@ -4,6 +4,7 @@ import json
 from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, date, datetime
+from hashlib import sha256
 from pathlib import Path
 
 from atmosiq.ingestion.hourly import UtcWindow, utc_key
@@ -29,32 +30,53 @@ def chunk_windows(window: UtcWindow) -> Iterator[UtcWindow]:
 
 def _load_chunk(
     source: HourlySource, window: UtcWindow, checkpoints: Path, timeout: float, cache_only: bool
-) -> dict:
+) -> tuple[dict, dict, bool]:
     path = checkpoints / source.name / f"{window.start_date}_{window.end_date}.json"
     url = request_url(source, window)
+    downloaded = False
     try:
-        with path.open(encoding="utf-8") as handle:
-            cached = json.load(handle)
+        content = path.read_bytes()
     except FileNotFoundError:
         if cache_only:
             raise ValueError(f"missing checkpoint {path}") from None
         payload = fetch_hourly(source, window, timeout, retries=2)
         retrieved_at = datetime.now(UTC).isoformat()
-        batch = normalize_hourly(payload, window, source, input_mode="historical_backfill")
-        write_snapshot(
-            path, {"request_url": url, "retrieved_at_utc": retrieved_at, "payload": payload}
-        )
-        return batch
+        normalize_hourly(payload, window, source, input_mode="historical_backfill")
+        try:
+            write_snapshot(
+                path,
+                {"request_url": url, "retrieved_at_utc": retrieved_at, "payload": payload},
+                overwrite=False,
+            )
+            downloaded = True
+        except FileExistsError:
+            # A simultaneous acquisition already preserved the response for this request.
+            pass
+        content = path.read_bytes()
+    try:
+        cached = json.loads(content)
     except ValueError as error:
         raise ValueError(f"cannot read checkpoint {path}: {error}") from error
 
     if not isinstance(cached, dict) or cached.get("request_url") != url or "payload" not in cached:
         raise ValueError(f"checkpoint {path} does not match this request")
-    return normalize_hourly(cached["payload"], window, source, input_mode="historical_backfill")
+    batch = normalize_hourly(cached["payload"], window, source, input_mode="historical_backfill")
+    evidence = {
+        "path": path.relative_to(checkpoints).as_posix(),
+        "sha256": sha256(content).hexdigest(),
+        "request_url": url,
+        "retrieved_at_utc": cached.get("retrieved_at_utc"),
+    }
+    return batch, evidence, downloaded
 
 
 def collect_history(
-    window: UtcWindow, checkpoints: Path, *, timeout: float, cache_only: bool = False
+    window: UtcWindow,
+    checkpoints: Path,
+    *,
+    timeout: float,
+    cache_only: bool = False,
+    capture_log: list[tuple[dict, bool]] | None = None,
 ) -> dict:
     hours = [utc_key(hour) for hour in window.hours()]
     units = {
@@ -77,11 +99,15 @@ def collect_history(
         source_windows = []
         for chunk in chunk_windows(window):
             try:
-                batch = _load_chunk(source, chunk, checkpoints, timeout, cache_only)
+                batch, evidence, downloaded = _load_chunk(
+                    source, chunk, checkpoints, timeout, cache_only
+                )
             except (OSError, ValueError) as error:
                 raise ValueError(
                     f"{source.name} {chunk.start_date} through {chunk.end_date}: {error}"
                 ) from error
+            if capture_log is not None:
+                capture_log.append((evidence, downloaded))
             location = batch["location"]
             for record in batch["records"]:
                 hour = record["timestamp_utc"]

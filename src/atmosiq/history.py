@@ -6,11 +6,12 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
-from hashlib import file_digest
+from hashlib import sha256
 from itertools import groupby
 from pathlib import Path
 
 from atmosiq.analysis import FIELDS, profile, timestamp
+from atmosiq.ingestion.archive import archive_cutoff, checksum, manifest_path
 from atmosiq.ingestion.backfill import chunk_windows
 from atmosiq.ingestion.hourly import UtcWindow, utc_key
 from atmosiq.ingestion.providers.historical_sources import AQI, HISTORICAL_SOURCES
@@ -239,6 +240,8 @@ def _read_requests(path: Path, span: UtcWindow) -> list[dict]:
             run["requests"] += 1
         elif run is not None and event in ("complete", "interrupted"):
             run.update(status=event, finished_at_utc=instant)
+            if values:
+                run.update(evidence=json.loads(values[0]))
             elapsed = timestamp(instant) - timestamp(run["started_at_utc"])
             run["elapsed_seconds"] = elapsed.total_seconds()
             run = None
@@ -247,6 +250,19 @@ def _read_requests(path: Path, span: UtcWindow) -> list[dict]:
 
 def manifest(dataset_path: Path, dataset: dict, checkpoints: Path, requests: Path) -> dict:
     window = _window(dataset)
+    digest = checksum(dataset_path)
+    provenance_path = manifest_path(dataset_path)
+    acquisition = {}
+    expected_hashes = {}
+    if provenance_path.is_file():
+        provenance = json.loads(provenance_path.read_text(encoding="utf-8-sig"))
+        archive_cutoff(provenance, dataset, digest)
+        acquisition = {"acquisition": provenance["acquisition"]}
+        expected_hashes = {
+            item["path"]: item["sha256"] for item in acquisition["acquisition"]["checkpoints"]
+        }
+    else:
+        acquisition = {"legacy_acquisition_evidence": "unbound"}
     sources = {}
     for source in HISTORICAL_SOURCES:
         retrievals = []
@@ -254,9 +270,13 @@ def manifest(dataset_path: Path, dataset: dict, checkpoints: Path, requests: Pat
         count = 0
         for chunk in chunk_windows(window):
             path = checkpoints / source.name / f"{chunk.start_date}_{chunk.end_date}.json"
-            cached = json.loads(path.read_text(encoding="utf-8"))
+            content = path.read_bytes()
+            cached = json.loads(content)
             if cached.get("request_url") != request_url(source, chunk):
                 raise ValueError(f"checkpoint does not match expected source request: {path}")
+            relative = path.relative_to(checkpoints).as_posix()
+            if expected_hashes and sha256(content).hexdigest() != expected_hashes.get(relative):
+                raise ValueError(f"checkpoint differs from the archive manifest: {path}")
             retrieved = cached.get("retrieved_at_utc")
             if retrieved is not None:
                 retrievals.append(timestamp(retrieved))
@@ -285,8 +305,6 @@ def manifest(dataset_path: Path, dataset: dict, checkpoints: Path, requests: Pat
             "availability_limitation": source.timing_limit,
         }
     runs = _read_requests(requests, window)
-    with dataset_path.open("rb") as handle:
-        checksum = file_digest(handle, "sha256").hexdigest()
     return {
         "schema_version": dataset["schema_version"],
         "window_utc": dataset["window_utc"],
@@ -297,7 +315,8 @@ def manifest(dataset_path: Path, dataset: dict, checkpoints: Path, requests: Pat
         "expected_hours": dataset["coverage"]["expected_hours"],
         "dataset_rows": len(dataset["records"]),
         "dataset_bytes": dataset_path.stat().st_size,
-        "dataset_sha256": checksum,
+        "dataset_sha256": digest,
+        **acquisition,
         "checkpoint_bytes": sum(source["checkpoint_bytes"] for source in sources.values()),
         "sources": sources,
         "acquisition_runs": runs,

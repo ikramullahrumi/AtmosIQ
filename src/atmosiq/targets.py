@@ -8,6 +8,7 @@ from pathlib import Path
 
 from atmosiq.analysis import CALM_WIND_LIMIT, timestamp
 from atmosiq.features import CITY, physical_value
+from atmosiq.ingestion.archive import archive_cutoff
 from atmosiq.ingestion.backfill import RAIN_EVENT_MM
 from atmosiq.ingestion.hourly import utc_key
 from atmosiq.ingestion.operational import HOUR, utc_hour
@@ -61,14 +62,8 @@ def load_archive(history: Path, manifest: Path) -> tuple[dict, str, datetime | N
     data = history.read_bytes()
     metadata = json.loads(manifest.read_text(encoding="utf-8-sig"))
     checksum = sha256(data).hexdigest()
-    if metadata["dataset_sha256"] != checksum:
-        raise ValueError("historical snapshot differs from its acquisition manifest")
-    completed = [
-        timestamp(run["finished_at_utc"])
-        for run in metadata["acquisition_runs"]
-        if run["status"] == "complete"
-    ]
-    return json.loads(data), checksum, max(completed, default=None)
+    dataset = json.loads(data)
+    return dataset, checksum, archive_cutoff(metadata, dataset, checksum)
 
 
 def historical_labels(snapshot: dict, *, known_by: datetime | None = None) -> dict:

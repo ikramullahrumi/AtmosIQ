@@ -30,7 +30,7 @@ def test_frozen_archive_checksums_and_availability_are_separate_from_publication
             {
                 "dataset_sha256": sha256(data).hexdigest(),
                 "acquisition_runs": [
-                    {"status": "complete", "finished_at_utc": ARCHIVE.isoformat()}
+                    {"status": "complete", "requests": 1, "finished_at_utc": ARCHIVE.isoformat()}
                 ],
             }
         )
@@ -40,6 +40,34 @@ def test_frozen_archive_checksums_and_availability_are_separate_from_publication
         proxy_targets({}, ARCHIVE, ARCHIVE - HOUR)
     history.write_bytes(data + b"\n")
     with pytest.raises(ValueError, match="differs from"):
+        load_archive(history, manifest)
+
+
+def test_legacy_archive_ignores_replays_and_keeps_ambiguous_completion_unknown(tmp_path):
+    history, manifest = tmp_path / "history.json", tmp_path / "manifest.json"
+    history.write_bytes(b'{"records": []}')
+    initial = {"status": "complete", "requests": 2, "finished_at_utc": ARCHIVE.isoformat()}
+    replay = {
+        "status": "complete", "requests": 0,
+        "finished_at_utc": (ARCHIVE + timedelta(days=2)).isoformat(),
+    }
+    metadata = {
+        "dataset_sha256": sha256(history.read_bytes()).hexdigest(),
+        "acquisition_runs": [initial, replay, replay],
+    }
+    manifest.write_text(json.dumps(metadata), encoding="utf-8")
+    assert load_archive(history, manifest)[2] == ARCHIVE
+    for ambiguous in (
+        [replay], [initial, {**replay, "requests": 1}], [initial, {"status": "complete"}]
+    ):
+        manifest.write_text(
+            json.dumps({**metadata, "acquisition_runs": ambiguous}), encoding="utf-8"
+        )
+        assert load_archive(history, manifest)[2] is None
+    manifest.write_text(json.dumps({**metadata, "legacy_acquisition_evidence": "unbound"}))
+    assert load_archive(history, manifest)[2] is None
+    manifest.write_text(json.dumps({**metadata, "acquisition_runs": None}))
+    with pytest.raises(ValueError, match="invalid archive provenance"):
         load_archive(history, manifest)
 
 
