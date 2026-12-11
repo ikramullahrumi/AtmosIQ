@@ -12,7 +12,8 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from atmosiq.config import LAHORE_LATITUDE, LAHORE_LONGITUDE, LAHORE_NAME, LAHORE_TIMEZONE
-from atmosiq.ingestion.hourly import UtcWindow, utc_key
+from atmosiq.ingestion.hourly import UtcWindow
+from atmosiq.time import utc_hour, utc_key
 
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 MODEL = "era5"
@@ -115,9 +116,10 @@ def _timestamp(value: object) -> datetime:
         raise ValueError(f"invalid hourly timestamp {value!r}") from error
     if timestamp.utcoffset() not in (None, timedelta(0)):
         raise ValueError(f"hourly timestamp {value!r} is not UTC")
-    if timestamp.minute or timestamp.second or timestamp.microsecond:
+    stamp = timestamp.replace(tzinfo=UTC)
+    if stamp != utc_hour(stamp):
         raise ValueError(f"hourly timestamp {value!r} is not on an hour boundary")
-    return timestamp.replace(tzinfo=UTC)
+    return stamp
 
 
 def _bounded_number(

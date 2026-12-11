@@ -3,11 +3,13 @@
 import os
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from math import isfinite
 from pathlib import Path
 
-from atmosiq.analysis import timestamp
-from atmosiq.features import CITY, feature_row
-from atmosiq.ingestion.operational import read_issue
+from atmosiq.domain import CITY
+from atmosiq.features import CARRY_LIMIT_HOURS, LAGS, METRICS, WINDOWS, physical_value
+from atmosiq.ingestion.operational import LIVE_SOURCES, read_issue
+from atmosiq.time import as_utc, timestamp, utc_hour
 
 
 @dataclass(frozen=True)
@@ -17,6 +19,7 @@ class Group:
     primary_key: tuple[str, ...]
     event_time: str
     columns: dict[str, str]
+    nullable: tuple[str, ...]
 
 
 RAW = Group(
@@ -41,29 +44,48 @@ RAW = Group(
         "grid_longitude": "float",
         "value": "float",
     },
+    ("provider_run", "value"),
 )
 
 
-def _feature_type(name: str) -> str:
-    if name.endswith(("_source", "_availability")):
-        return "string"
-    if name.endswith(("_missing", "_imputed")):
-        return "boolean"
-    if name in {"hour", "day", "weekday", "month"} or name.endswith(("_hours", "_count")):
-        return "integer"
-    return "float"
-
-
-def _feature_columns() -> dict[str, str]:
-    hour = datetime(2025, 1, 1, tzinfo=UTC)
-    fields = feature_row([], hour, hour)["features"]
-    return {
+def _feature_schema() -> tuple[dict[str, str], tuple[str, ...]]:
+    columns = {
         "location_id": "string",
         "issue_hour": "timestamp",
         "issued_at": "timestamp",
         "track": "string",
-        **{name: _feature_type(name) for name in fields},
+        **dict.fromkeys(("hour", "day", "weekday", "month"), "integer"),
+        **dict.fromkeys(("daily_sin", "daily_cos", "annual_sin", "annual_cos"), "float"),
     }
+    nullable = []
+    for field in METRICS:
+        columns.update({
+            field: "float", f"{field}_missing": "boolean", f"{field}_imputed": "boolean",
+            f"{field}_age_hours": "integer", f"{field}_availability": "string",
+            f"{field}_source": "string",
+        })
+        nullable.extend((field, f"{field}_age_hours", f"{field}_source"))
+        for lag in LAGS:
+            name = f"{field}_lag_{lag}h"
+            columns.update({
+                name: "float", f"{name}_imputed": "boolean",
+                f"{name}_availability": "string", f"{name}_source": "string",
+            })
+            nullable.extend((name, f"{name}_source"))
+        change = f"{field}_change_1h"
+        columns[change] = "float"
+        nullable.append(change)
+        for hours in WINDOWS:
+            prefix = f"{field}_rolling_{hours}h"
+            for count in ("count", "imputed_count", "assumed_count"):
+                columns[f"{prefix}_{count}"] = "integer"
+            columns[f"{prefix}_mean"] = "float"
+            nullable.append(f"{prefix}_mean")
+        if field == "wind_direction_10m":
+            for name in (f"{field}_sin", f"{field}_cos"):
+                columns[name] = "float"
+                nullable.append(name)
+    return columns, tuple(nullable)
 
 
 FEATURES = Group(
@@ -71,7 +93,7 @@ FEATURES = Group(
     1,
     ("location_id", "issue_hour", "issued_at", "track"),
     "issued_at",
-    _feature_columns(),
+    *_feature_schema(),
 )
 
 
@@ -120,18 +142,40 @@ def raw_at_issue(issue_path: Path, *, include_legacy: bool = False) -> list[dict
     return rows
 
 
+def _matches_type(kind: str, value) -> bool:
+    if kind == "string":
+        return isinstance(value, str) and bool(value.strip())
+    if kind == "integer":
+        return type(value) is int
+    if kind == "boolean":
+        return type(value) is bool
+    if kind == "float":
+        return type(value) in (int, float) and isfinite(value)
+    return isinstance(value, datetime)
+
+
 def checked_rows(group: Group, rows: list[dict]) -> list[dict]:
-    """Validate timestamps and keys before handing a small batch to the SDK."""
+    """Validate schema and domain values before handing a batch to the SDK."""
     checked = {}
     for row in rows:
         if row.keys() != group.columns.keys():
             raise ValueError(f"row differs from {group.name} v{group.version} schema")
-        typed = {
-            field: _store_time(value)
-            if value is not None and group.columns[field] == "timestamp"
-            else value
-            for field, value in row.items()
-        }
+        typed = {}
+        for name, kind in group.columns.items():
+            value = row[name]
+            if value is None and name in group.nullable:
+                typed[name] = None
+                continue
+            if kind == "timestamp" and isinstance(value, str | datetime):
+                typed[name] = timestamp(value) if isinstance(value, str) else as_utc(value)
+                continue
+            if not _matches_type(kind, value):
+                raise ValueError(f"{group.name}.{name} requires a non-null {kind}")
+            typed[name] = value
+        _validate_domain(group, typed)
+        for name, kind in group.columns.items():
+            if kind == "timestamp" and typed[name] is not None:
+                typed[name] = _store_time(typed[name])
         key = tuple(typed[field] for field in group.primary_key)
         if None in key or typed[group.event_time] is None:
             raise ValueError(f"missing key or event time in {group.name}")
@@ -141,8 +185,61 @@ def checked_rows(group: Group, rows: list[dict]) -> list[dict]:
     return list(checked.values())
 
 
-def _store_time(value: str) -> datetime:
-    stamp = timestamp(value)
+def _validate_domain(group: Group, row: dict) -> None:
+    if row["location_id"] != CITY:
+        raise ValueError("feature-store location must be Lahore")
+    if group == RAW:
+        source = next((item for item in LIVE_SOURCES if item.name == row["source"]), None)
+        if source is None or row["field"] not in source.fields:
+            raise ValueError("raw feature-store source or field is unknown")
+        unit, low, high = source.fields[row["field"]]
+        if (row["model"], row["record_type"], row["unit"]) != (
+            source.model, source.record_type, unit or "dimensionless"
+        ):
+            raise ValueError("raw feature-store product or unit differs from its source")
+        value = row["value"]
+        if value is not None and ((low is not None and value < low)
+                                  or (high is not None and value > high)):
+            raise ValueError("raw feature-store value is outside source bounds")
+        if not -90 <= row["grid_latitude"] <= 90 or not -180 <= row["grid_longitude"] <= 180:
+            raise ValueError("raw feature-store grid is outside coordinate bounds")
+        run = row["provider_run"]
+        if (
+            row["evidence"] != "acquisition" or row["valid_time"] != utc_hour(row["issued_at"])
+            or not row["acquired_at"] == row["available_at"] <= row["issued_at"]
+            or (run is not None and run > row["acquired_at"])
+        ):
+            raise ValueError("raw feature-store times do not match acquisition evidence")
+    elif (
+        row["track"] not in {"verified", "assumed", "retrospective"}
+        or row["issue_hour"] != utc_hour(row["issued_at"])
+        or not (0 <= row["hour"] <= 23 and 1 <= row["day"] <= 31
+                and 0 <= row["weekday"] <= 6 and 1 <= row["month"] <= 12)
+    ):
+        raise ValueError("engineered feature-store calendar or issue metadata is invalid")
+    else:
+        for field in METRICS:
+            names = (field, *(f"{field}_lag_{lag}h" for lag in LAGS))
+            for name in names:
+                value = row[name]
+                if value is not None and physical_value(field, value) is None:
+                    raise ValueError(f"engineered feature {name} is outside physical bounds")
+                if row[f"{name}_availability"] not in (
+                    "verified", "assumed", "retrospective", "missing"
+                ):
+                    raise ValueError(f"engineered feature {name} has invalid availability")
+            age = row[f"{field}_age_hours"]
+            if age is not None and not 0 <= age <= CARRY_LIMIT_HOURS.get(field, 0):
+                raise ValueError(f"engineered feature {field} has an invalid age")
+            for hours in WINDOWS:
+                count = row[f"{field}_rolling_{hours}h_count"]
+                flags = (row[f"{field}_rolling_{hours}h_{name}_count"]
+                         for name in ("imputed", "assumed"))
+                if not 0 <= count <= hours or any(not 0 <= flag <= count for flag in flags):
+                    raise ValueError(f"engineered feature {field} has invalid rolling counts")
+
+
+def _store_time(stamp: datetime) -> datetime:
     # Hopsworks timestamps use millisecond precision. Rounding up keeps evidence conservative.
     return stamp + timedelta(microseconds=(-stamp.microsecond) % 1000)
 
@@ -166,19 +263,26 @@ def publish_sample(store, group: Group, rows: list[dict], make_frame) -> dict:
     saved = remote.read(
         start_time=min(stamps) - timedelta(seconds=1), end_time=max(stamps) + timedelta(seconds=1)
     )
-    columns = list(group.primary_key)
-    keys = [
-        tuple(
-            value.replace(tzinfo=UTC)
-            if group.columns[name] == "timestamp" and value.tzinfo is None
-            else value
-            for name, value in zip(columns, row, strict=True)
-        )
-        for row in saved[columns].itertuples(index=False, name=None)
-    ]
-    expected = {tuple(row[name] for name in columns) for row in checked}
-    if any(keys.count(key) != 1 for key in expected):
-        raise ValueError(f"{group.name} readback did not return each sample key exactly once")
+    columns = group.primary_key
+    expected = {tuple(row[name] for name in columns): row for row in checked}
+    returned = set()
+    for row in saved[list(group.columns)].to_dict(orient="records"):
+        for name, value in row.items():
+            if value is not None and value != value:
+                row[name] = None
+            elif group.columns[name] == "timestamp" and isinstance(value, datetime):
+                row[name] = value.replace(tzinfo=UTC) if value.tzinfo is None else as_utc(value)
+        key = tuple(row[name] for name in columns)
+        if key in expected:
+            invalid = any(
+                value is not None and not _matches_type(group.columns[name], value)
+                for name, value in row.items()
+            )
+            if invalid or key in returned or row != expected[key]:
+                raise ValueError(f"{group.name} readback has a duplicate or altered sample")
+            returned.add(key)
+    if returned != expected.keys():
+        raise ValueError(f"{group.name} readback is missing expected samples")
     return {
         "group": group.name,
         "version": group.version,

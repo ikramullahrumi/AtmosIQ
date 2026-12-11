@@ -1,14 +1,18 @@
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from shutil import copytree
+from subprocess import CalledProcessError
 
 import pytest
 
 from atmosiq import features
 from atmosiq.cli import main
-from atmosiq.feature_store import raw_at_issue
+from atmosiq.feature_store import RAW, checked_rows, raw_at_issue
 from atmosiq.features import Record, captured_records, feature_row
-from atmosiq.ingestion import operational
+from atmosiq.ingestion import operational, restore
+from atmosiq.ingestion.capture_index import INDEX, issue_index
 from atmosiq.ingestion.operational import HOUR, IncompleteCapture, collect_hour
 from atmosiq.ingestion.storage import write_snapshot
 
@@ -304,3 +308,117 @@ def test_operational_precedence_revisions_and_same_capture_wind():
         feature_row([*rows, replace(revised, value=55)], HOUR_UTC, cutoff)
     older_conflict = replace(initial, value=99)
     assert feature_row([initial, older_conflict, *rows], HOUR_UTC, cutoff)["features"] == mixed
+
+
+def test_capture_discovery_uses_actual_hour_and_bounds_source_reads(tmp_path, monkeypatch):
+    monkeypatch.setattr(operational, "fetch_hourly", fixture_fetch)
+    old_hour = HOUR_UTC - 100 * HOUR
+    collect_hour(tmp_path, clock=clock_after(old_hour))
+    delayed = HOUR_UTC - 80 * HOUR
+    collect_hour(tmp_path, scheduled=delayed, clock=clock_after(HOUR_UTC))
+    (tmp_path / INDEX).unlink()  # Exercise index rebuild from pre-index markers.
+    opened = []
+    reader = operational.read_issue
+
+    def tracked(path, **kwargs):
+        opened.append(path.parent.name)
+        return reader(path, **kwargs)
+
+    monkeypatch.setattr(operational, "read_issue", tracked)
+    hour = HOUR_UTC + HOUR
+    result = collect_hour(tmp_path, clock=clock_after(hour))
+    assert opened == [delayed.strftime("%Y%m%dT%HZ")]
+    assert read(attempt_dir(tmp_path, result) / "features.json") == feature_row(
+        captured_records(tmp_path), hour, datetime.fromisoformat(result["issued_at_utc"])
+    )
+
+
+def test_pilot_restore_falls_back_and_preserves_local_diagnostics(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(operational, "fetch_hourly", fixture_fetch)
+    source = tmp_path / "source"
+    issue = collect_hour(source, clock=clock_after(HOUR_UTC))
+    token = HOUR_UTC.strftime("%Y%m%dT%HZ")
+    root = tmp_path / "restored"
+    evidence = root / token / "attempts" / "local" / "attempt.json"
+    write_snapshot(evidence, {"status": "degraded"})
+    calls = []
+
+    def gh(*args):
+        if args[:2] == ("run", "list"):
+            assert args[args.index("--limit") + 1] == str(restore.RECENT_RUNS)
+            assert args[args.index("--branch") + 1] == "develop"
+            return json.dumps([{"databaseId": number} for number in range(5, 0, -1)])
+        if args[0] == "api":
+            number = int(args[1].split("/")[-2])
+            return json.dumps({"artifacts": [{
+                "id": number, "name": f"lahore-slot-{token}-attempt-{number}",
+                "expired": number == 5,
+            }]})
+        number = int(args[2])
+        calls.append(number)
+        if number == 4:
+            raise CalledProcessError(1, "gh")
+        stage = Path(args[-1])
+        copytree(source / token, stage)
+        if number == 3:
+            (attempt_dir(stage.parent, issue) / "features.json").unlink()
+        if number == 2:
+            restored = read(stage / "issue.json")
+            write_snapshot(stage / "issue.json", {**restored, "schema_version": 1})
+        return ""
+
+    assert restore.restore(root, "example/AtmosIQ", "develop", current_run="4", gh=gh) == 1
+    assert calls == [4, 3, 2, 1]
+    assert read(evidence) == {"status": "degraded"}
+    assert read(root / token / "issue.json") == issue
+    assert issue_index(root) == {issue["issue_hour_utc"]: token}
+    assert "Skipped" in capsys.readouterr().err
+    assert restore.restore(root, "example/AtmosIQ", "develop", current_run="4", gh=gh) == 0
+    assert calls == [4, 3, 2, 1]
+
+
+def test_raw_store_contract_validates_provider_units_and_times(tmp_path, monkeypatch):
+    monkeypatch.setattr(operational, "fetch_hourly", fixture_fetch)
+    collect_hour(tmp_path, clock=clock_after(HOUR_UTC))
+    rows = raw_at_issue(next(tmp_path.glob("*/issue.json")))
+    row = next(row for row in rows if row["field"] == "us_aqi")
+    assert checked_rows(RAW, [row])[0]["value"] == 0
+    assert checked_rows(RAW, [{**row, "value": None}])[0]["value"] is None
+    for changes, match in (
+        ({"unit": "ppm"}, "product or unit"),
+        ({"value": -1}, "source bounds"),
+        ({"available_at": row["issued_at"]}, "acquisition evidence"),
+        ({"grid_latitude": 91}, "coordinate bounds"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            checked_rows(RAW, [{**row, **changes}])
+
+
+def test_pilot_restore_recovers_after_marker_replacement_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(operational, "fetch_hourly", fixture_fetch)
+    source = tmp_path / "source"
+    root = tmp_path / "restored"
+    issue = collect_hour(source, clock=clock_after(HOUR_UTC))
+    token = HOUR_UTC.strftime("%Y%m%dT%HZ")
+    (root / token).mkdir(parents=True)
+
+    def gh(*args):
+        if args[:2] == ("run", "list"):
+            return '[{"databaseId": 1}]'
+        if args[0] == "api":
+            return json.dumps({"artifacts": [{
+                "id": 1, "name": f"lahore-slot-{token}", "expired": False,
+            }]})
+        copytree(source / token, Path(args[-1]))
+        return ""
+
+    def fail(*args, **kwargs):
+        raise OSError("injected restore marker failure")
+
+    with monkeypatch.context() as faults:
+        faults.setattr(restore, "write_snapshot", fail)
+        assert restore.restore(root, "example/AtmosIQ", "develop", gh=gh) == 0
+    assert attempt_dir(root, issue).is_dir()
+    assert not (root / token / "issue.json").exists()
+    assert restore.restore(root, "example/AtmosIQ", "develop", gh=gh) == 1
+    assert read(root / token / "issue.json") == issue

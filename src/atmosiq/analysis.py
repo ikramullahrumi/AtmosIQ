@@ -5,50 +5,23 @@ import gzip
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta
 from itertools import combinations, groupby
 from math import atan2, cos, degrees, hypot, isfinite, radians, sin
 from pathlib import Path
 from statistics import correlation, mean, quantiles
 from unicodedata import normalize
 
-from atmosiq.ingestion.hourly import UtcWindow, utc_key
+from atmosiq.domain import CALM_WIND_LIMIT, FIELDS
+from atmosiq.ingestion.hourly import UtcWindow
 from atmosiq.ingestion.providers.historical_sources import AQI
 from atmosiq.ingestion.providers.open_meteo import normalize_hourly
+from atmosiq.time import available_at_issue as available_at_issue
+from atmosiq.time import timestamp, utc_key
 
-FIELDS = {
-    "temperature_2m": ("°C", -273.15, None),
-    "relative_humidity_2m": ("%", 0, 100),
-    "precipitation": ("mm", 0, None),
-    "rain": ("mm", 0, None),
-    "wind_speed_10m": ("km/h", 0, None),
-    "wind_direction_10m": ("°", 0, 360),
-    "uv_index": ("dimensionless", 0, None),
-    "us_aqi": ("USAQI", 0, None),
-    "rain_event": ("binary", 0, 1),
-}
 LAGS = (1, 24, 168)
-CALM_WIND_LIMIT = 1.0
 
 type Series = dict[datetime, int | float]
-
-
-def timestamp(value: str) -> datetime:
-    parsed = datetime.fromisoformat(value)
-    if parsed.utcoffset() is None:
-        raise ValueError(f"timestamp needs a timezone: {value}")
-    return parsed.astimezone(UTC)
-
-
-def available_at_issue(
-    issue: datetime, available: datetime | None, *, run: datetime | None = None, forecast=False
-) -> bool:
-    times = (issue, available, run)
-    if any(value is not None and value.utcoffset() is None for value in times):
-        raise ValueError("availability and issue times must include timezones")
-    if forecast:
-        return run is not None and available is not None and run <= available <= issue
-    return available is not None and available <= issue
 
 
 def rain_events(values: Iterable[float]) -> dict:

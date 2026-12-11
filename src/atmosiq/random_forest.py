@@ -10,7 +10,7 @@ from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 
-from atmosiq.analysis import CALM_WIND_LIMIT, FIELDS
+from atmosiq.domain import CALM_WIND_LIMIT, FIELDS
 from atmosiq.evaluation import DIRECTION, RAIN
 from atmosiq.forest_features import FeatureGrid
 from atmosiq.targets import HORIZONS, OUTPUTS

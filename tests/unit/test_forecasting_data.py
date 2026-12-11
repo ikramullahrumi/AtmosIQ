@@ -191,13 +191,15 @@ def test_feature_store_smoke_uses_offline_upserts_and_point_in_time_readback():
         def __getitem__(self, columns):
             return Frame([{column: row[column] for column in columns} for row in self.rows])
 
-        def itertuples(self, *, index, name):
-            return (tuple(row.values()) for row in self.rows)
+        def to_dict(self, *, orient):
+            assert orient == "records"
+            return [dict(row) for row in self.rows]
 
     class Store:
         def __init__(self):
             self.rows = {}
             self.writes = 0
+            self.outside = []
 
         def get_or_create_feature_group(self, **options):
             assert not options["online_enabled"] and options["event_time"] == "issued_at"
@@ -211,13 +213,46 @@ def test_feature_store_smoke_uses_offline_upserts_and_point_in_time_readback():
             self.writes += 1
 
         def read(self, *, start_time, end_time):
-            assert start_time < ISSUE < end_time
-            return Frame(list(self.rows.values()))
+            assert start_time < end_time
+            return Frame([
+                row for row in (*self.rows.values(), *self.outside)
+                if start_time <= row["issued_at"] < end_time
+            ])
 
+    store = Store()
+    row = feature_record(feature_row([], ISSUE, ISSUE))
+    older = feature_record(feature_row([], ISSUE - HOUR, ISSUE - HOUR))
+    store.outside = [checked_rows(FEATURES, [older])[0]]
     result = publish_sample(
-        Store(),
+        store,
         FEATURES,
-        [feature_record(feature_row([], ISSUE, ISSUE))],
+        [row, row],
         lambda rows, columns: Frame(rows),
     )
     assert result["sample_keys"] == 1 and result["verified_upserts"] == 2
+    assert store.writes == 2
+    assert store.read(start_time=ISSUE - HOUR, end_time=ISSUE).rows == store.outside
+    assert len(store.read(start_time=ISSUE, end_time=ISSUE + HOUR).rows) == 1
+    store.outside = checked_rows(FEATURES, [row])
+    with pytest.raises(ValueError, match="duplicate or altered"):
+        publish_sample(store, FEATURES, [row], lambda rows, columns: Frame(rows))
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    (
+        ({"hour": "afternoon"}, "integer"),
+        ({"hour": True}, "integer"),
+        ({"track": None}, "non-null string"),
+        ({"hour": 24}, "calendar"),
+        ({"uv_index": float("nan")}, "float"),
+        ({"relative_humidity_2m": 110}, "outside physical bounds"),
+        ({"temperature_2m_rolling_6h_count": 7}, "rolling counts"),
+        ({"temperature_2m_age_hours": 3}, "invalid age"),
+    ),
+)
+def test_engineered_feature_schema_rejects_invalid_payloads(changes, message):
+    row = feature_record(feature_row([], ISSUE, ISSUE))
+    assert checked_rows(FEATURES, [row])[0]["uv_index"] is None
+    with pytest.raises(ValueError, match=message):
+        checked_rows(FEATURES, [{**row, **changes}])
