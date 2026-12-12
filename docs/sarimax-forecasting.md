@@ -1,6 +1,6 @@
 # Lahore SARIMAX forecasting
 
-This milestone fits the first forecasting family on the approved proxy archive. It evaluates agreement with ERA5, CAMS and archived GFS products in the retrospective research track. Historical publication times, observed-outcome accuracy and verified operational performance remain unresolved. [Proxy policy and baselines](baseline-forecasting.md) · [Issue #12](https://github.com/ikramullahrumi/AtmosIQ/issues/12)
+This milestone fits the first forecasting family on the frozen proxy archive. It evaluates agreement with ERA5, CAMS and archived GFS products in the retrospective research track. Historical publication times, observed-outcome accuracy and verified operational performance remain unresolved. [Proxy policy and baselines](baseline-forecasting.md) · [Issue #12](https://github.com/ikramullahrumi/AtmosIQ/issues/12)
 
 ## Modeling and selection
 
@@ -48,17 +48,19 @@ Seven outputs had 52,692 common keys each across the horizons. Direction had 51,
 
 SARIMAX RMSE on wet precipitation keys was 1.251 mm versus 1.212 mm for climatology, while dry RMSE was 0.054 mm versus 0.321 mm. The tested training smearing factor of 1.0093 slightly increased RMSE from 0.16827 to 0.16851 mm on the training assessment, so the run kept the raw inverse. The output constraints adjusted 849 precipitation, 734 rain-probability, 700 humidity and 10,850 UV predictions. Other scalar bounds did not change predictions. Rain probabilities in the [0.10, 0.20) bin averaged 0.122 against an archive event frequency of 0.210. The weighted absolute calibration gap across the reported bins was 0.043.
 
-## Reproduce
+## Fit and evaluate a new generation
 
 Use Python 3.13 with the `forecast` extra, the frozen archive and a [verified baseline generation](benchmark-artifacts.md). The benchmark used one BLAS thread. This command fits and evaluates offline. To use the preserved baseline artifacts, adopt them first and pass the adoption directory to `--baselines`.
+
+Run from the repository root in the activated Python environment. In POSIX shells, replace the PowerShell environment assignments with `export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1` and use a backslash for line continuation.
 
 ```powershell
 $env:OPENBLAS_NUM_THREADS = '1'
 $env:OMP_NUM_THREADS = '1'
-.\.venv\Scripts\python.exe -m atmosiq.sarimax_report `
+python -m atmosiq.sarimax_report `
     --history artifacts/lahore-full/dataset.json `
     --manifest artifacts/lahore-full/audit/manifest.json `
-    --baselines artifacts/baselines --output-dir artifacts/sarimax
+    --baselines artifacts/reproduction/baselines --output-dir artifacts/reproduction/sarimax
 ```
 
 The published generation contains `model.json`, `validation.json` and `validation-predictions.csv.gz`. The JSON model stores parameters, state and covariance, deterministic regressor configuration, transformations, the archive checksum, source eligibility, and dependency versions. New runs compare reloaded and in-memory forecasts across all validation origins and horizons. The validation report includes diagnostic results, fit warnings, convergence and iteration counts, timing and artifact size. This advances R08–R13, R37, R39 and R44. Hosted training, registry registration and production scheduling remain pending.

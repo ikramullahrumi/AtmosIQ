@@ -1,6 +1,6 @@
 # Lahore full historical assessment
 
-The approved backfill covers **December 1, 2024 through November 30, 2026 UTC**. It contains 17,520 unique hours and all nine fields for each hour. The dataset is suitable for retrospective exploratory analysis. Candidate target validity and historical issue-time inputs remain under review. [Tracking issue](https://github.com/ikramullahrumi/AtmosIQ/issues/6)
+The frozen backfill covers **December 1, 2024 through November 30, 2026 UTC**. It contains 17,520 unique hours and all nine fields for each hour. The dataset is suitable for retrospective exploratory analysis. Candidate target validity and historical issue-time inputs remain under review. [Tracking issue](https://github.com/ikramullahrumi/AtmosIQ/issues/6)
 
 ## Acquisition and integrity
 
@@ -44,7 +44,7 @@ For a future issue-time audit, preserve model initialization, valid time, and ac
 
 ## Reproduce the local outputs
 
-Use `.[dev,analysis]` and a local filesystem that supports hard links. A backfill reuses existing checkpoints on restart and writes a provenance manifest beside its dataset. Use a separate output for each changed dataset or checkpoint generation. To replay the frozen Lahore checkpoints without requests, write the reconstruction and EDA outputs to new paths.
+Run from the repository root in the activated Python environment on a local filesystem with hard-link support. Install the `analysis` extra for figures or pass `--no-plots` to the audit. A fresh download requires provider access. For a fresh acquisition over these dates, omit `--cache-only` and use a new checkpoint directory, output path, and request log. A backfill reuses existing checkpoints on restart and writes a provenance manifest beside its dataset. Use a separate output for each changed dataset or checkpoint generation. To replay the frozen Lahore checkpoints without requests, write the reconstruction and EDA outputs to new paths.
 
 ```powershell
 python -m atmosiq.cli backfill --start 2024-12-01 --end 2026-11-30 --checkpoint-dir artifacts/lahore-full/checkpoints --cache-only --output artifacts/lahore-reconstruction/dataset.json --request-log artifacts/lahore-reconstruction/requests.tsv
@@ -55,4 +55,4 @@ The manifest binds the dataset checksum, requested coverage, coverage status, an
 
 The original Lahore manifest remains usable for research. It attests to one successful request-bearing run for the frozen archive, ending at `2026-12-09T09:54:39.476309+00:00`. Readers ignore zero-request legacy runs and leave ambiguous evidence unresolved. A new reconstruction from the original checkpoints has six unknown receipt times, so its versioned manifest leaves completion unknown. Keep using the original manifest with the checksum-matched archive to reproduce the existing benchmarks. Acquisition evidence describes what was received, and provider publication times and retrospective proxy eligibility remain unchanged.
 
-The evidence inputs are local. `availability-probes.json` records the January 15, 2025 and July 15, 2026 GFS Seamless requests and the January 15, 2025 ECMWF IFS request, all for 00:00 UTC at the configured Lahore coordinates. `aqi-components.json` is the global CAMS response for May 22–23, 2025 UTC with `us_aqi` and its six US pollutant sub-indices. The options are optional for basic EDA. The audit generates `manifest.json`, `report.json`, `report.md`, and figures in PNG and SVG. Data, checkpoints, request traces, and generated outputs stay under ignored `artifacts/`.
+The evidence inputs are local. `availability-probes.json` records the January 15, 2025 and July 15, 2026 GFS Seamless requests and the January 15, 2025 ECMWF IFS request, all for 00:00 UTC at the configured Lahore coordinates. `aqi-components.json` is the global CAMS response for May 22–23, 2025 UTC with `us_aqi` and its six US pollutant sub-indices. Both evidence options can be omitted for basic EDA. The audit generates `manifest.json`, `report.json`, `report.md`, and figures in PNG and SVG. Data, checkpoints, request traces, and generated outputs stay under ignored `artifacts/`.

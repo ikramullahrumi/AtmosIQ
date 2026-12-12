@@ -6,7 +6,7 @@ The writer prepares and checks the generation in a temporary directory on the sa
 
 ## Read and compare
 
-Use the verifier to locate a generation before opening its files. Add `--id` to select a known generation. SARIMAX accepts `--baseline-id` and Random Forest accepts `--benchmark-id` to pin an expected comparison. Without a pin they use the comparison directory's current pointer. Comparison readers verify the archive, partition, policy, artifacts and keys before scoring. Publication checks that the copied comparison forecasts match that verified parent.
+Use the verifier from the repository root in the activated Python environment. It checks an existing generation without fitting a model or recalculating scores. The example assumes `artifacts/sarimax` already has a published generation. Add `--id` to select a known generation. SARIMAX accepts `--baseline-id` and Random Forest accepts `--benchmark-id` to pin an expected comparison. Without a pin they use the comparison directory's current pointer. Comparison readers verify the archive, partition, policy, artifacts and keys before scoring. Publication checks that the copied comparison forecasts match that verified parent.
 
 ```powershell
 python -m atmosiq.benchmarks verify --family sarimax --output-dir artifacts/sarimax
