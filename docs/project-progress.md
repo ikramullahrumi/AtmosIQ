@@ -8,17 +8,17 @@ The runnable implementation and Python CI are on [develop](https://github.com/ik
 | --- | --- | --- |
 | Historical acquisition and EDA | 17,520 aligned UTC hours from 315 checkpoints, seasonal and full-period analysis, and stable acquisition identities. [Historical assessment](lahore-full-history.md) · [Archive provenance PR](https://github.com/ikramullahrumi/AtmosIQ/pull/19) | Historical publication timing and independent target validation. |
 | Operational data and features | GFS and CAMS capture pilot, point-in-time feature generation, and local schema and recovery coverage. [Forecasting data](forecasting-data.md) · [Pilot recovery PR](https://github.com/ikramullahrumi/AtmosIQ/pull/23) | Hosted Feature Store behavior, durable recovery, and production scheduling. |
-| Forecasting research | Climatology, persistence, SARIMAX, and Random Forest cover eight outputs and 24 horizons in retrospective validation. [Baselines](baseline-forecasting.md) · [SARIMAX](sarimax-forecasting.md) · [Random Forest](random-forest-forecasting.md) | Independent observed outcomes, final-test evaluation, LSTM, and model promotion. |
+| Forecasting research | Climatology, persistence, SARIMAX, Random Forest, and LSTM cover eight outputs and 24 horizons in retrospective validation. [Baselines](baseline-forecasting.md) · [SARIMAX](sarimax-forecasting.md) · [Random Forest](random-forest-forecasting.md) | Independent observed outcomes, final-test evaluation, and model promotion. |
 | Benchmark publication | Local immutable generations with artifact verification, legacy adoption, and reload parity. [Artifact guide](benchmark-artifacts.md) · [Publication PR](https://github.com/ikramullahrumi/AtmosIQ/pull/21) | Hosted model registration and promotion. |
 | Continuous integration | Ruff and 119 tests passed on the reviewed architecture and recovery change. [Python CI](https://github.com/ikramullahrumi/AtmosIQ/actions/runs/48852523977) | The Actions runtime deprecation warning remains deferred. |
 
 ## Scientific evaluation
 
-The scientific v2 comparison now has verified baseline, SARIMAX, and Random Forest generations. The Random Forest retry completed after the candidate-mask correction in [PR #29](https://github.com/ikramullahrumi/AtmosIQ/pull/29). The local [LSTM milestone](lstm-forecasting.md) adds deterministic fixture training and compatible immutable publication. Its full-archive comparison remains pending. [Evaluation protocol](evaluation-protocol.md) | [LSTM issue #30](https://github.com/ikramullahrumi/AtmosIQ/issues/30)
+The scientific v2 comparison has verified baseline, SARIMAX, Random Forest, and LSTM generations. The Random Forest retry completed after the candidate-mask correction in [PR #29](https://github.com/ikramullahrumi/AtmosIQ/pull/29). The [LSTM milestone](lstm-forecasting.md) completed its full-archive benchmark. The [model selection and explanation work](model-selection.md) reproduces the five-model comparison and records provisional recommendations. Full explanation execution remains pending. [Evaluation protocol](evaluation-protocol.md) | [LSTM issue #30](https://github.com/ikramullahrumi/AtmosIQ/issues/30)
 
 ## Remaining deliverables
 
-- Run the full-archive LSTM benchmark and compare the three model families on the scientific v2 cohort, then complete model explanations. Preserve final-test isolation until the protocol calls for evaluation.
+- Review the provisional model recommendations and the bounded explanation plan. Preserve final-test isolation until the protocol calls for evaluation.
 - Verify hosted Feature Store and Model Registry behavior. Connect inference, training, and model promotion to evidence from scheduled and drift-triggered workflows.
 - Implement the LangGraph forecast, alert, report, and drift nodes with persistent state and logs.
 - Deploy the public dashboard and demonstrate the full hosted workflow. The [requirements](requirements.md) record the assignment deliverables, source distinctions, and submission deadline.
