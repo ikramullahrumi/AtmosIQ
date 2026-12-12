@@ -20,6 +20,8 @@ from atmosiq.evaluation import ForecastKey, _check_value
 from atmosiq.features import CITY
 from atmosiq.ingestion.archive import checksum
 from atmosiq.ingestion.storage import write_snapshot
+from atmosiq.protocol import LEGACY, EvaluationProtocol
+from atmosiq.protocol import VERSION as SCIENTIFIC
 from atmosiq.targets import HORIZONS, OUTPUTS, Split, load_archive
 from atmosiq.time import timestamp, utc_key
 
@@ -64,7 +66,7 @@ def archive_reference(path: Path, digest: str, acquired: datetime) -> dict:
     }
 
 
-def _policy(config: dict) -> dict:
+def _policy(config: dict) -> None:
     settings = config.get("evaluation_config", config)
     if (
         config["policy_version"] != POLICY_VERSION
@@ -75,7 +77,38 @@ def _policy(config: dict) -> dict:
         or settings["rain_threshold_mm"] != RAIN_EVENT_MM
     ):
         raise ValueError("benchmark policy, horizons, track or holdout seal is incompatible")
-    return {field: config[field] for field in ("track", "policy_version", "splits")}
+    version = protocol_version(config)
+    if version == SCIENTIFIC:
+        spans = config["splits"]
+        names = ("train", "calibration", "selection", "validation", "test")
+        if spans.keys() != set(names):
+            raise ValueError("scientific benchmark is missing a protocol partition")
+        EvaluationProtocol(
+            *(
+                Split(
+                    name,
+                    timestamp(spans[name]["start_utc"]),
+                    timestamp(spans[name]["end_exclusive_utc"]),
+                )
+                for name in names
+            )
+        )
+
+
+def protocol_version(config: dict) -> str:
+    version = config.get("evaluation_protocol", LEGACY)
+    if version not in (LEGACY, SCIENTIFIC):
+        raise ValueError("unknown evaluation protocol")
+    return version
+
+
+def check_output_protocol(root: Path, family: str, version: str) -> None:
+    if (root / POINTER).exists():
+        current = resolve(root, family)
+        if protocol_version(current.manifest["config"]) != version:
+            raise ValueError("use a separate output directory for each evaluation protocol")
+    elif version == SCIENTIFIC and (root / REPORT).exists():
+        raise ValueError("scientific results require a separate directory from legacy evidence")
 
 
 def _partition(config: dict) -> Split:
@@ -152,7 +185,9 @@ class Benchmark:
             "predictions_sha256": self.manifest["files"][PREDICTIONS],
         }
 
-    def check(self, archive: dict, splits: dict) -> None:
+    def check(self, archive: dict, splits: dict, version: str = LEGACY) -> None:
+        if protocol_version(self.manifest["config"]) != version:
+            raise ValueError("comparison benchmark uses a different evaluation protocol")
         if self.manifest["archive"] != archive or self.manifest["config"]["splits"] != splits:
             raise ValueError("comparison benchmark archive provenance or partition does not match")
 
@@ -314,8 +349,11 @@ def publish(
     )
     reference = comparison.reference if comparison else None
     manifest, predictions = _describe(stage, family, archive, files, reference, origin)
+    config = manifest["config"]
+    protocol = protocol_version(config)
+    check_output_protocol(root, family, protocol)
     if comparison is not None:
-        comparison.check(archive, manifest["config"]["splits"])
+        comparison.check(archive, config["splits"], protocol)
         names = (*MODELS[comparison.manifest["family"]], "proxy_target")
         with _rows(predictions) as rows, comparison.rows() as compared:
             if any(

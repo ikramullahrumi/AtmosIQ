@@ -13,6 +13,7 @@ from atmosiq.ingestion.hourly import utc_key
 from atmosiq.ingestion.operational import HOUR
 from atmosiq.ingestion.providers.historical_sources import HISTORICAL_SOURCES
 from atmosiq.ingestion.storage import write_snapshot
+from atmosiq.protocol import LEGACY, VERSION, EvaluationProtocol
 from atmosiq.sarimax import CHANNELS, FilterState
 from atmosiq.targets import OUTPUTS, Split
 
@@ -28,7 +29,13 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def _models(*args):
+def _models(train, state_data, train_exog, state_exog, *, selection, state_start):
+    assert len(train_exog) == len(train["temperature_2m"]) == 39
+    assert train["temperature_2m"][0] == 21
+    assert state_start == START + 40 * HOUR
+    assert state_data["temperature_2m"][0] == 20
+    assert selection.start == START + 80 * HOUR
+    assert len(state_exog) == 104 + 24
     # A fixed scalar state exercises the real rolling filter without running model selection.
     state = FilterState(
         np.zeros(1),
@@ -55,11 +62,16 @@ def _models(*args):
 
 @pytest.fixture
 def archive(tmp_path, monkeypatch):
-    for module in (baseline_report, baselines, sarimax_report):
-        monkeypatch.setattr(module, "SPLITS", SPLITS)
+    protocol = EvaluationProtocol(
+        Split("train", START, START + 40 * HOUR),
+        Split("calibration", START + 40 * HOUR, START + 80 * HOUR),
+        Split("selection", START + 80 * HOUR, START + 112 * HOUR),
+        Split("validation", START + 112 * HOUR, START + 144 * HOUR),
+        SPLITS[2],
+    )
+    monkeypatch.setattr(baselines, "SPLITS", SPLITS)
     for module in (baseline_report, sarimax_report):
-        monkeypatch.setattr(module, "VALIDATION", SPLITS[1])
-    monkeypatch.setattr(sarimax_report, "TRAIN", SPLITS[0])
+        monkeypatch.setattr(module, "PROTOCOL", protocol)
     fields = {name: source.name for source in HISTORICAL_SOURCES for name in source.fields}
     source_provenance = {
         source.name: [{"model": source.model, "record_type": source.record_type}]
@@ -135,9 +147,9 @@ def test_baseline_to_sarimax_cli_and_full_reload(tmp_path, monkeypatch, archive,
     assert sarimax_report.main(args) == 0
     sarimax = benchmarks.resolve(output, "sarimax")
     assert sarimax.manifest["comparison"] == saved.reference
-    assert sarimax.manifest["coverage"]["keys"] == len(OUTPUTS) * sum(64 - h for h in range(1, 25))
+    assert sarimax.manifest["coverage"]["keys"] == len(OUTPUTS) * sum(32 - h for h in range(1, 25))
     report = read(sarimax.path / benchmarks.REPORT)
-    assert report["reloaded_model_verified_origins_per_output"] == 64
+    assert report["reloaded_model_verified_origins_per_output"] == 32
     assert report["reload_parity"] == {"rtol": 1e-9, "atol": 1e-11}
     with sarimax.rows() as rows:
         rows = list(rows)
@@ -167,7 +179,7 @@ def test_baseline_to_sarimax_cli_and_full_reload(tmp_path, monkeypatch, archive,
                 output, stage, "sarimax", sarimax.manifest["archive"], comparison=alternative
             )
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         args[-1].writerow(["partial"])
         raise OSError("injected scoring interruption")
 
@@ -200,9 +212,12 @@ def test_generation_pin_and_metadata_checks(tmp_path, baseline):
         bundle.check(
             {**bundle.manifest["archive"], "dataset_sha256": "0" * 64},
             bundle.manifest["config"]["splits"],
+            VERSION,
         )
     with pytest.raises(ValueError, match="archive provenance or partition"):
-        bundle.check(bundle.manifest["archive"], {})
+        bundle.check(bundle.manifest["archive"], {}, VERSION)
+    with pytest.raises(ValueError, match="different evaluation protocol"):
+        bundle.check(bundle.manifest["archive"], bundle.manifest["config"]["splits"], LEGACY)
     manifest = bundle.path / benchmarks.MANIFEST
     changed = read(manifest)
     changed["version"] += 1
@@ -265,11 +280,19 @@ def test_legacy_adoption_idempotence_and_digest_pin(tmp_path, archive, baseline)
     legacy = tmp_path / "legacy"
     legacy.mkdir()
     _copy_generation(bundle, legacy)
+    hashes_by_file = {}
+    for name in ("climatology.json", benchmarks.REPORT):
+        path = legacy / name
+        content = read(path)
+        content["config"].pop("evaluation_protocol")
+        write_snapshot(path, content)
+    for name in bundle.manifest["files"]:
+        hashes_by_file[name] = benchmarks.checksum(legacy / name)
     output = tmp_path / "adopted"
     with pytest.raises(ValueError, match="adopt legacy artifacts"):
         benchmarks.resolve(legacy, "baselines")
     hashes = tmp_path / "trusted.json"
-    write_snapshot(hashes, bundle.manifest["files"])
+    write_snapshot(hashes, hashes_by_file)
     args = [
         "adopt",
         "--family",
@@ -288,7 +311,8 @@ def test_legacy_adoption_idempotence_and_digest_pin(tmp_path, archive, baseline)
     assert (output / benchmarks.POINTER).read_bytes() == pointer
     adopted = benchmarks.resolve(output, "baselines")
     assert adopted.manifest["origin"] == "adopted_legacy"
-    assert adopted.manifest["files"] == bundle.manifest["files"]
+    assert adopted.manifest["files"] == hashes_by_file
+    assert benchmarks.protocol_version(adopted.manifest["config"]) == LEGACY
     source = legacy / benchmarks.PREDICTIONS
     content = source.read_bytes()
     with gzip.open(source, "rt", encoding="utf-8", newline="") as stream:

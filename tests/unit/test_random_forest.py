@@ -7,6 +7,7 @@ import joblib
 import numpy as np
 import pytest
 
+from atmosiq import forest_report
 from atmosiq.evaluation import DIRECTION, RAIN
 from atmosiq.features import METRICS, Record, archive_feature_row, feature_row
 from atmosiq.forest_evaluation import KEY_COLUMNS, score_validation
@@ -19,16 +20,18 @@ from atmosiq.forest_report import (
 )
 from atmosiq.ingestion.hourly import utc_key
 from atmosiq.ingestion.operational import HOUR
+from atmosiq.protocol import EvaluationProtocol
 from atmosiq.random_forest import (
     PRECIP,
     UV,
     FitLog,
+    PeakMemory,
     constrain,
     fit_forest,
     partition_keys,
     train_sample,
 )
-from atmosiq.targets import HORIZONS, OUTPUTS, SPLITS
+from atmosiq.targets import HORIZONS, OUTPUTS, SPLITS, Split
 
 START = SPLITS[0].start
 SMALL = {"n_estimators": 2, "max_depth": 3, "min_samples_leaf": 2, "max_features": 0.5}
@@ -134,7 +137,7 @@ def test_sampling_reproducible_and_preserves_horizons_seasons_extremes_and_wet_k
 
 
 def test_chronology_and_calibration_have_a_full_origin_purge():
-    fit, cal = rain_partitions(13128)
+    fit, cal = rain_partitions(12456, 13128)
     assert cal.origin.min() - fit.origin.max() == 25
     assert fit.valid.max() < cal.origin.min() and cal.valid.max() == 13127
     assert set(cal.horizon) == set(HORIZONS)
@@ -229,3 +232,48 @@ def test_common_key_evaluation_rejects_mismatched_benchmark():
         score_validation(
             grid, keys, predictions, flags, {}, iter(baseline), csv.writer(io.StringIO())
         )
+
+
+def test_declared_forest_fits_keep_calibration_and_comparison_disjoint(monkeypatch):
+    grid = grid_fixture(340)
+
+    def split(name, start, end):
+        return Split(name, START + start * HOUR, START + end * HOUR)
+
+    protocol = EvaluationProtocol(
+        split("train", 0, 120),
+        split("calibration", 120, 180),
+        split("selection", 180, 240),
+        split("validation", 240, 300),
+        split("test", 300, 340),
+    )
+    monkeypatch.setattr(forest_report, "PROTOCOL", protocol)
+    monkeypatch.setattr(forest_report, "CONFIGS", (SMALL, {**SMALL, "max_depth": 4}))
+    fit_forest_original = forest_report.fit_forest
+    calibrate_original = forest_report._calibrate
+    calibration_keys = []
+
+    def fit(g, keys, output, *args, **kwargs):
+        assert keys.valid.max() < 120
+        if output == RAIN:
+            assert keys.origin.max() < 96
+        return fit_forest_original(g, keys, output, *args, **kwargs)
+
+    def calibrate(model, grid, calibration, selection):
+        assert calibration.origin.min() == 120 and calibration.valid.max() == 179
+        assert selection.origin.min() == 180 and selection.valid.max() == 239
+        calibration_keys.append(len(calibration))
+        return calibrate_original(model, grid, calibration, selection)
+
+    monkeypatch.setattr(forest_report, "fit_forest", fit)
+    monkeypatch.setattr(forest_report, "_calibrate", calibrate)
+    log = FitLog()
+    models, result = forest_report.fit_models(grid, log, PeakMemory(), 6000)
+    assert result["status"] == "complete"
+    assert models.keys() == OUTPUTS.keys()
+    assert list(result["selection"][PRECIP]) == ["compact", "expanded", "hurdle"]
+    assert len(log.entries) == 18 and len(calibration_keys) == 2
+    assert all(
+        sum(bool(row.get("selected")) for row in runs.values()) == 1
+        for runs in result["selection"].values()
+    )

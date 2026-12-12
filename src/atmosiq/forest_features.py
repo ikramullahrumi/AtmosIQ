@@ -3,12 +3,11 @@
 from calendar import isleap
 from collections import deque
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from math import asin, cos, degrees, radians, sin, tau
+from datetime import datetime
+from math import cos, sin, tau
 
 import numpy as np
 
-from atmosiq.config import LAHORE_LATITUDE, LAHORE_LONGITUDE
 from atmosiq.domain import FIELDS
 from atmosiq.evaluation import DIRECTION
 from atmosiq.features import (
@@ -20,11 +19,12 @@ from atmosiq.features import (
     Record,
     archive_feature_row,
 )
+from atmosiq.solar import deep_night
+from atmosiq.solar import solar_elevation as solar_elevation
 from atmosiq.targets import OUTPUTS
 from atmosiq.time import HOUR, timestamp
 
 SCHEMA_VERSION = 1
-DEEP_NIGHT = -6.0
 ORIGIN_CALENDAR = ("hour", "month", "daily_sin", "daily_cos", "annual_sin", "annual_cos")
 TARGET_COLUMNS = (
     "target_daily_sin",
@@ -40,37 +40,6 @@ WIND_COLUMNS = (f"{DIRECTION}_sin", f"{DIRECTION}_cos", f"{DIRECTION}_missing")
 ENVIRONMENT = tuple(field for field in METRICS if field != DIRECTION)
 
 
-def solar_elevation(valid: datetime) -> float:
-    """NOAA fractional-year approximation, evaluated at a UTC instant."""
-    if valid.utcoffset() is None:
-        raise ValueError("solar position requires a timezone")
-    utc = valid.astimezone(UTC)
-    hour = utc.hour + utc.minute / 60 + (utc.second + utc.microsecond / 1e6) / 3600
-    phase = tau * (utc.timetuple().tm_yday - 1 + (hour - 12) / 24) / (365 + isleap(utc.year))
-    equation = 229.18 * (
-        0.000075
-        + 0.001868 * cos(phase)
-        - 0.032077 * sin(phase)
-        - 0.014615 * cos(2 * phase)
-        - 0.040849 * sin(2 * phase)
-    )
-    declination = (
-        0.006918
-        - 0.399912 * cos(phase)
-        + 0.070257 * sin(phase)
-        - 0.006758 * cos(2 * phase)
-        + 0.000907 * sin(2 * phase)
-        - 0.002697 * cos(3 * phase)
-        + 0.00148 * sin(3 * phase)
-    )
-    hour_angle = radians(((hour * 60 + equation + 4 * LAHORE_LONGITUDE) % 1440) / 4 - 180)
-    latitude = radians(LAHORE_LATITUDE)
-    elevation = sin(latitude) * sin(declination) + cos(latitude) * cos(declination) * cos(
-        hour_angle
-    )
-    return degrees(asin(max(-1.0, min(1.0, elevation))))
-
-
 def calendar_row(valid: datetime, elevation: float, previous_elevation: float) -> list[float]:
     local = valid.astimezone(LOCAL_TIME)
     daily = tau * local.hour / 24
@@ -82,7 +51,7 @@ def calendar_row(valid: datetime, elevation: float, previous_elevation: float) -
         cos(annual),
         elevation,
         elevation >= 0,
-        max(elevation, previous_elevation) <= DEEP_NIGHT,
+        deep_night(elevation, previous_elevation),
     ]
 
 

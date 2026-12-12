@@ -4,9 +4,15 @@ from math import isfinite
 
 import numpy as np
 
-from atmosiq.evaluation import RAIN, ForecastKey, aggregate_horizons, evaluate_group
+from atmosiq.evaluation import (
+    RAIN,
+    ForecastKey,
+    aggregate_horizons,
+    evaluate_group,
+    scientific_summary,
+)
 from atmosiq.forest_features import FeatureGrid
-from atmosiq.random_forest import PRECIP, UV, Keys
+from atmosiq.random_forest import UV, Keys
 from atmosiq.targets import HORIZONS, OUTPUTS
 from atmosiq.time import HOUR, utc_key
 
@@ -100,7 +106,7 @@ def score_validation(
                 for name in BENCHMARKS:
                     predictions[name][key] = float(base[name]) if base[name] else None
                 writer.writerow([*identity, target, *(predictions[name][key] for name in MODELS)])
-            result = evaluate_group(output, horizon, references, predictions)
+            result = evaluate_group(output, horizon, references, predictions, scientific=True)
             result["constraint_adjustments"] = int(adjustments[output][mask].sum())
             result["paired_percent_improvement"] = {
                 name: _delta(
@@ -109,39 +115,35 @@ def score_validation(
                 )
                 for name in BENCHMARKS
             }
-            if output in (PRECIP, UV):
-                if output == PRECIP:
-                    strata = {"wet": raw_targets[mask] > 0, "dry": raw_targets[mask] == 0}
-                else:
-                    daylight, night = solar_elevation[mask] >= 0, deep_night[mask]
-                    strata = {
-                        "daylight": daylight,
-                        "twilight": ~(daylight | night),
-                        "deep_night": night,
-                    }
+            if output == UV:
+                daylight, night = solar_elevation[mask] >= 0, deep_night[mask]
+                strata = {
+                    "daylight": daylight,
+                    "twilight": ~(daylight | night),
+                    "deep_night": night,
+                }
                 result["strata"] = {
                     name: _paired_stratum(output, horizon, references, predictions, flags)
                     for name, flags in strata.items()
                 }
-                if output == UV:
-                    flag = deep_night[mask]
-                    result["deep_night"] = {
-                        "keys": int(flag.sum()),
-                        "positive_prediction": {
-                            name: sum(
-                                bool(keep and prediction is not None and prediction > 0)
-                                for prediction, keep in zip(pred.values(), flag, strict=True)
-                            )
-                            for name, pred in predictions.items()
-                        },
-                    }
+                flag = deep_night[mask]
+                result["deep_night"] = {
+                    "keys": int(flag.sum()),
+                    "positive_prediction": {
+                        name: sum(
+                            bool(keep and prediction is not None and prediction > 0)
+                            for prediction, keep in zip(pred.values(), flag, strict=True)
+                        )
+                        for name, pred in predictions.items()
+                    },
+                }
             if output == RAIN:
                 result["calibration"] = {
                     name: rain_reliability(raw_targets[mask], probabilities[mask])
                     for name, probabilities in rain_variants.items()
                 }
             horizons[horizon] = result
-        aggregated = aggregate_horizons(horizons)
+        aggregated = scientific_summary(horizons)
         aggregated["paired_percent_improvement"] = {
             name: _delta(
                 aggregated["paired"][MODEL]["scores"][metric]["mean"],

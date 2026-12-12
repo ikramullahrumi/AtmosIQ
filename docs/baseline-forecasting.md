@@ -1,5 +1,7 @@
 # Lahore proxy targets and baseline forecasting
 
+The reported historical results use `lahore-retrospective-v1`. The commands below run the [versioned scientific protocol](evaluation-protocol.md) and produce a separate generation.
+
 The `lahore-proxy-v1` policy admits the checksum-matched historical products as research targets. The experiments estimate agreement with these products. Independent real-world accuracy remains unresolved. [Foundation report](forecasting-data.md) · [Issue #10](https://github.com/ikramullahrumi/AtmosIQ/issues/10)
 
 ## Eligibility and experiment tracks
@@ -74,7 +76,7 @@ In the activated Python environment, run from the repository root. The example b
 python -m atmosiq.baseline_report `
     --history artifacts/lahore-full/dataset.json `
     --manifest artifacts/lahore-full/audit/manifest.json `
-    --output-dir artifacts/reproduction/baselines --plot
+    --output-dir artifacts/scientific-v2/baselines --plot
 ```
 
 The published [benchmark generation](benchmark-artifacts.md) contains `climatology.json`, validation-only `validation-predictions.csv.gz`, `validation.json` and the optional `validation.png`. Both JSON artifacts record the checksum, policy version, split boundaries, experiment cutoff and model and evaluation configuration. The plot compares both baselines on paired validation keys across all horizons, with one panel per output. The work advances R08, R10–R12, R37, R39 and R44. Hosted storage and scheduling are pending.

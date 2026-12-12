@@ -7,7 +7,6 @@ import sys
 from dataclasses import replace
 from hashlib import file_digest
 from importlib.metadata import version
-from io import BytesIO
 from pathlib import Path
 from time import perf_counter
 
@@ -17,15 +16,21 @@ import numpy as np
 from atmosiq.baselines import POLICY_VERSION, proxy_targets
 from atmosiq.benchmarks import archive_reference, publish, resolve, stage_at
 from atmosiq.domain import RAIN_EVENT_MM
-from atmosiq.evaluation import DIRECTION, RAIN, angular_error
+from atmosiq.evaluation import DIRECTION, RAIN, angular_error, selection_loss
 from atmosiq.forest_evaluation import score_validation
 from atmosiq.forest_features import build_grid
 from atmosiq.ingestion.storage import write_snapshot
+from atmosiq.protocol import (
+    MAX_HORIZON,
+    PROTOCOL,
+    ExperimentBudget,
+    IncompleteExperiment,
+    select_candidate,
+)
 from atmosiq.random_forest import (
     CONFIGS,
     FIT_LIMIT,
     MAX_ROWS,
-    PILOT_HORIZONS,
     PRECIP,
     PRIMARY_ROWS,
     SEED,
@@ -41,16 +46,12 @@ from atmosiq.random_forest import (
     sample_summary,
     train_sample,
 )
-from atmosiq.targets import OUTPUTS, SPLITS, load_archive
+from atmosiq.targets import OUTPUTS, load_archive
 from atmosiq.time import HOUR, timestamp, utc_key
 
-TRAIN, VALIDATION, _ = SPLITS
-CALIBRATION_HOURS = 28 * 24
-SCREEN_HOURS = 14 * 24
-PURGE_HOURS = 24
+PURGE_HOURS = MAX_HORIZON
 BUDGET_SECONDS = 45 * 60
 MEMORY_LIMIT = 2 * 1024**3
-PILOT_OUTPUTS = ("temperature_2m", PRECIP, RAIN)
 
 
 def development_snapshot(snapshot: dict) -> dict:
@@ -59,16 +60,14 @@ def development_snapshot(snapshot: dict) -> dict:
         "records": [
             row
             for row in snapshot["records"]
-            if TRAIN.start <= timestamp(row["timestamp_utc"]) < VALIDATION.end
+            if PROTOCOL.fit.start <= timestamp(row["timestamp_utc"]) < PROTOCOL.test.start
         ],
     }
 
 
-def rain_partitions(training_end: int) -> tuple[Keys, Keys]:
-    boundary = training_end - CALIBRATION_HOURS
-    return partition_keys(0, boundary, origin_end=boundary - PURGE_HOURS), partition_keys(
-        boundary, training_end
-    )
+def rain_partitions(fit_end: int, calibration_end: int) -> tuple[Keys, Keys]:
+    fit = partition_keys(0, fit_end, origin_end=fit_end - PURGE_HOURS)
+    return fit, partition_keys(fit_end, calibration_end)
 
 
 def _features(grid, keys):
@@ -76,7 +75,9 @@ def _features(grid, keys):
 
 
 def validation_keys(grid) -> Keys:
-    return partition_keys(grid.index(VALIDATION.start), grid.index(VALIDATION.end))
+    return partition_keys(
+        grid.index(PROTOCOL.comparison.start), grid.index(PROTOCOL.comparison.end)
+    )
 
 
 def night_policy(grid, train_end: int) -> dict:
@@ -87,7 +88,7 @@ def night_policy(grid, train_end: int) -> dict:
     return {
         "training_night_hours": int(eligible.sum()),
         "positive_training_references": positive,
-        "enabled": bool(eligible.any() and positive == 0),
+        "enabled": True,
     }
 
 
@@ -133,162 +134,66 @@ def _calibrate(model: Forest, grid, calibration: Keys, screen: Keys) -> dict:
     }
 
 
-def _artifact_size(model) -> int:
-    sink = BytesIO()
-    joblib.dump(model, sink, compress=3)
-    return sink.tell()
+def candidate_plan() -> dict:
+    return {
+        output: ("compact", "expanded", "hurdle") if output == PRECIP else ("compact", "expanded")
+        for output in OUTPUTS
+    }
 
 
 def fit_models(grid, log: FitLog, memory: PeakMemory, requested_rows: int):
-    train_end = grid.index(TRAIN.end)
-    validation_end = grid.index(VALIDATION.end)
-    screen = partition_keys(train_end, train_end + SCREEN_HOURS)
-    full_train = partition_keys(0, train_end)
-    rain_fit, rain_calibration = rain_partitions(train_end)
-    night = night_policy(grid, train_end)
-    candidates = {}
-    pilot = {}
-    training = {}
-    calibration = {}
-    selection = {}
+    def peak():
+        memory.update()
+        return memory.peak
 
-    def fit(output, selected, config, label, subset=screen, calibration_keys=rain_calibration):
-        model = fit_forest(grid, selected, output, config, log, label)
-        if output == RAIN:
-            calibration[label] = _calibrate(model, grid, calibration_keys, subset)
-        predictions, _ = _point_predictions(grid, subset, model, night["enabled"])
-        loss = _loss(output, grid.targets[output][subset.valid], predictions)
-        return model, loss
-
-    print("Starting the pooled versus separate-horizon pilot.", flush=True)
-    for output in PILOT_OUTPUTS:
+    budget = ExperimentBudget(BUDGET_SECONDS, memory=peak, memory_limit=MEMORY_LIMIT)
+    fit_end = grid.index(PROTOCOL.fit.end)
+    selection = partition_keys(
+        grid.index(PROTOCOL.selection.start), grid.index(PROTOCOL.selection.end)
+    )
+    full_train = partition_keys(0, fit_end)
+    rain_fit, rain_calibration = rain_partitions(fit_end, grid.index(PROTOCOL.calibration.end))
+    night = night_policy(grid, fit_end)
+    plan = candidate_plan()
+    models, sampling, all_attempts = {}, {}, {}
+    for output, names in plan.items():
+        budget.check()
         source = rain_fit if output == RAIN else full_train
         sample = train_sample(grid, source, output, requested_rows)
-        training[output] = sample_summary(grid, sample, output)
-        pooled, loss = fit(output, sample, CONFIGS[0], f"{output} pooled compact")
-        candidates[output] = [(pooled, loss)]
-        pilot[output] = {
-            "pooled_fit_seconds": log.entries[-1]["seconds"],
-            "pooled_rows": len(sample),
-            "pooled_bytes": _artifact_size(pooled),
-            "horizons": {},
-        }
-        for horizon in PILOT_HORIZONS:
-            subset = screen.subset(screen.horizon == horizon)
-            fit_keys = sample.subset(sample.horizon == horizon)
-            cal_keys = rain_calibration.subset(rain_calibration.horizon == horizon)
-            specialist, separate = fit(
-                output, fit_keys, CONFIGS[0], f"{output} pilot +{horizon}", subset, cal_keys
+        sampling[output] = sample_summary(grid, sample, output)
+        attempts, options = {}, {}
+        for name in names:
+            budget.check()
+            config = CONFIGS[int(name == "expanded")]
+            model = fit_forest(
+                grid, sample, output, config, log, f"{output} {name}", hurdle=name == "hurdle"
             )
-            prediction, _ = _point_predictions(grid, subset, pooled, night["enabled"])
-            pilot[output]["horizons"][horizon] = {
-                "pooled": _loss(output, grid.targets[output][subset.valid], prediction),
-                "separate": separate,
-                "separate_fit_seconds": log.entries[-1]["seconds"],
-                "separate_rows": len(fit_keys),
-                "separate_bytes": _artifact_size(specialist),
-            }
-        print(f"Pilot complete for {output}.", flush=True)
-    memory.update()
-    peak_pilot = memory.peak
-    pilot_fits = len(log.entries)
-    max_pooled = max(group["pooled_fit_seconds"] for group in pilot.values())
-    projected_fit = sum(entry["seconds"] for entry in log.entries) + max_pooled * (5 + 3 * 8)
-    compact_only = projected_fit > BUDGET_SECONDS * 0.85 or peak_pilot > MEMORY_LIMIT * 0.85
-    active_rows = max(6_000, min(requested_rows, 36_000)) if compact_only else requested_rows
-    print(
-        f"Pilot projected {projected_fit:.1f}s for fitting and used "
-        f"{peak_pilot / 1024**2:.0f} MiB. Retaining pooled forests.",
-        flush=True,
-    )
-    models = {}
-    for output in OUTPUTS:
-        source = rain_fit if output == RAIN else full_train
-        sample = train_sample(
-            grid, source, output, requested_rows if output in pilot else active_rows
-        )
-        training[output] = sample_summary(grid, sample, output)
-        options = candidates.pop(output, [])
-        for index, config in enumerate(CONFIGS[:1] if compact_only else CONFIGS):
-            if index == 0 and options:
-                continue
-            options.append(
-                fit(output, sample, config, f"{output} pooled configuration {index + 1}")
+            calibration = (
+                _calibrate(model, grid, rain_calibration, selection) if output == RAIN else None
             )
-        eligible = [
-            (model, score)
-            for model, score in options
-            if score["mse"] is not None and score["eligible"] == score["scored"]
-        ]
-        if not eligible:
-            raise ValueError(f"no finite forest with complete screening coverage for {output}")
-        winner, loss = min(eligible, key=lambda item: item[1]["mse"])
-        models[output] = winner
-        selection[output] = {
-            "candidates": [
-                {
-                    "parameters": model.estimator.get_params(),
-                    "screen": score,
-                    "selected": model is winner,
-                }
-                for model, score in options
-            ],
-            "selected_screen": loss,
-        }
-        print(f"Selected {output} depth {winner.estimator.max_depth}.", flush=True)
-
-    hurdle_results = {"evaluated": False, "reason": "pilot budget favored required model coverage"}
-    measured_fits = sum(entry["seconds"] for entry in log.entries)
-    if (
-        not compact_only
-        and measured_fits + 3 * max_pooled < BUDGET_SECONDS * 0.85
-        and memory.peak < MEMORY_LIMIT * 0.85
-    ):
-        sample = train_sample(grid, full_train, PRECIP, active_rows)
-        hurdle = fit_forest(
-            grid, sample, PRECIP, CONFIGS[0], log, "precipitation hurdle", hurdle=True
-        )
-        single = models[PRECIP]
-        screen_y = grid.targets[PRECIP][screen.valid]
-        screen_p = _point_predictions(grid, screen, hurdle, night["enabled"])[0]
-        hurdle_score = _loss(PRECIP, screen_y, screen_p)
-        selected = (
-            hurdle_score["scored"] == hurdle_score["eligible"]
-            and hurdle_score["mse"] < selection[PRECIP]["selected_screen"]["mse"]
-        )
-        validation = partition_keys(train_end, validation_end)
-        y = grid.targets[PRECIP][validation.valid]
-        hurdle_results = {
-            "evaluated": True,
-            "selection": "hurdle" if selected else "single_regressor",
-            "screen_hurdle": hurdle_score,
-            "threshold": "total precipitation > 0 mm",
-            "validation": {},
-        }
-        for name, model in (("single_regressor", single), ("hurdle", hurdle)):
-            value, _ = _point_predictions(grid, validation, model, night["enabled"])
-            hurdle_results["validation"][name] = {
-                "overall": _loss(PRECIP, y, value),
-                "wet": _loss(PRECIP, y[y > 0], value[y > 0]),
-                "dry": _loss(PRECIP, y[y == 0], value[y == 0]),
-            }
-        if selected:
-            models[PRECIP] = hurdle
-        print(f"Precipitation challenger selected: {hurdle_results['selection']}.", flush=True)
+            predictions, _ = _point_predictions(grid, selection, model, night["enabled"])
+            targets = grid.targets[output][selection.valid]
+            score = _loss(output, targets, predictions)
+            attempts[name] = {"config": config, "screen": score, "calibration": calibration}
+            if score["mse"] is not None and score["eligible"] == score["scored"]:
+                attempts[name]["loss"] = selection_loss(output, targets, predictions)
+                options[name] = model
+            budget.check()
+        winner = select_candidate(names, {name: row.get("loss") for name, row in attempts.items()})
+        models[output] = options[winner]
+        attempts[winner]["selected"] = True
+        all_attempts[output] = attempts
 
     return models, {
-        "pilot": pilot,
-        "pilot_fits": pilot_fits,
-        "pilot_peak_bytes": peak_pilot,
-        "projected_fit_seconds": projected_fit,
+        "status": "complete",
+        "seed": SEED,
+        "budget_seconds": BUDGET_SECONDS,
+        "memory_limit_bytes": MEMORY_LIMIT,
         "requested_rows": requested_rows,
-        "remaining_series_rows_cap": active_rows,
         "architecture": "pooled direct horizon-conditioned",
-        "training": training,
-        "selection": selection,
-        "calibration": calibration,
+        "training": sampling,
+        "selection": all_attempts,
         "uv_night_policy": night,
-        "precipitation_challenger": hurdle_results,
     }
 
 
@@ -328,19 +233,23 @@ def run(args, memory: PeakMemory) -> None:
     snapshot, digest, acquired = load_archive(args.history, args.manifest)
     if acquired is None:
         raise ValueError("archive manifest needs a completed acquisition")
-    splits = {
-        split.name: {"start_utc": utc_key(split.start), "end_exclusive_utc": utc_key(split.end)}
-        for split in SPLITS
-    }
+    protocol = PROTOCOL.config()
     provenance = archive_reference(args.manifest, digest, acquired)
     benchmark = resolve(args.benchmarks, "sarimax", expected_id=args.benchmark_id)
-    benchmark.check(provenance, splits)
+    benchmark.check(provenance, protocol["splits"], protocol["evaluation_protocol"])
     archive = development_snapshot(snapshot)
     targets, eligibility = proxy_targets(archive, acquired, acquired)
-    grid = build_grid(archive, targets, TRAIN.start, VALIDATION.end)
+    grid = build_grid(archive, targets, PROTOCOL.fit.start, PROTOCOL.comparison.end)
     feature_seconds = perf_counter() - start
     log = FitLog()
-    models, training = fit_models(grid, log, memory, args.rows)
+    try:
+        models, training = fit_models(grid, log, memory, args.rows)
+    except IncompleteExperiment:
+        raise
+    except ValueError as error:
+        raise IncompleteExperiment(
+            f"candidate plan produced no complete family: {error}"
+        ) from error
     night = training["uv_night_policy"]["enabled"]
     keys = validation_keys(grid)
     config = {
@@ -353,12 +262,8 @@ def run(args, memory: PeakMemory) -> None:
         "policy_version": POLICY_VERSION,
         "track": "retrospective",
         "final_test": "sealed",
-        "splits": splits,
-        "screen_end_exclusive_utc": utc_key(VALIDATION.start + SCREEN_HOURS * HOUR),
-        "rain_calibration_start_utc": utc_key(TRAIN.end - CALIBRATION_HOURS * HOUR),
-        "rain_fit_origin_end_exclusive_utc": utc_key(
-            TRAIN.end - (CALIBRATION_HOURS + PURGE_HOURS) * HOUR
-        ),
+        **protocol,
+        "rain_fit_origin_end_exclusive_utc": utc_key(PROTOCOL.fit.end - PURGE_HOURS * HOUR),
         "rain_fit_purge_hours": PURGE_HOURS,
         "rain_threshold_mm": RAIN_EVENT_MM,
         "uv_deep_night_zero": night,
@@ -437,9 +342,11 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--history", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--benchmarks", type=Path, default=Path("artifacts/sarimax"))
+    parser.add_argument("--benchmarks", type=Path, default=Path("artifacts/scientific-v2/sarimax"))
     parser.add_argument("--benchmark-id", help="pin a verified SARIMAX generation")
-    parser.add_argument("--output-dir", type=Path, default=Path("artifacts/random-forest"))
+    parser.add_argument(
+        "--output-dir", type=Path, default=Path("artifacts/scientific-v2/random-forest")
+    )
     parser.add_argument(
         "--rows", type=int, default=PRIMARY_ROWS, help="pooled upper limit per output"
     )
@@ -449,6 +356,9 @@ def main(argv=None) -> int:
     try:
         with PeakMemory() as memory:
             run(args, memory)
+    except KeyboardInterrupt:
+        print("Incomplete experiment: Random Forest run interrupted", file=sys.stderr)
+        return 130
     except (KeyError, OSError, ValueError, AssertionError) as error:
         print(f"AtmosIQ Random Forest report failed: {error}", file=sys.stderr)
         return 1
