@@ -1,18 +1,22 @@
 import csv
 import io
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import joblib
 import numpy as np
 import pytest
 
 from atmosiq import forest_report
-from atmosiq.evaluation import DIRECTION, RAIN
+from atmosiq.evaluation import DIRECTION, RAIN, selection_loss
 from atmosiq.features import METRICS, Record, archive_feature_row, feature_row
+from atmosiq.forest_diagnostics import selection_coverage, undefined_direction
 from atmosiq.forest_evaluation import KEY_COLUMNS, score_validation
 from atmosiq.forest_features import TARGET_COLUMNS, FeatureGrid, build_grid, solar_elevation
 from atmosiq.forest_report import (
+    _ranking_loss,
     development_snapshot,
     night_policy,
     predict_validation,
@@ -25,6 +29,7 @@ from atmosiq.random_forest import (
     PRECIP,
     UV,
     FitLog,
+    Keys,
     PeakMemory,
     constrain,
     fit_forest,
@@ -268,12 +273,261 @@ def test_declared_forest_fits_keep_calibration_and_comparison_disjoint(monkeypat
     monkeypatch.setattr(forest_report, "fit_forest", fit)
     monkeypatch.setattr(forest_report, "_calibrate", calibrate)
     log = FitLog()
-    models, result = forest_report.fit_models(grid, log, PeakMemory(), 6000)
+    events = []
+    models, result = forest_report.fit_models(grid, log, PeakMemory(), 6000, events.append)
     assert result["status"] == "complete"
     assert models.keys() == OUTPUTS.keys()
     assert list(result["selection"][PRECIP]) == ["compact", "expanded", "hurdle"]
     assert len(log.entries) == 18 and len(calibration_keys) == 2
+    finished = [event for event in events if event["event"] == "candidate_finished"]
+    assert len(finished) == 17
+    assert all(row["coverage"]["rejection_reason"] is None for row in finished)
+    assert all(row["coverage"]["eligible"] == row["coverage"]["scored"] for row in finished)
     assert all(
         sum(bool(row.get("selected")) for row in runs.values()) == 1
         for runs in result["selection"].values()
     )
+
+
+def test_selection_coverage_identifies_key_and_numeric_failures():
+    expected = Keys(np.array([0, 1, 2, 3, 4]), np.array([1, 1, 2, 2, 2]))
+    forecast = Keys(np.array([0, 2, 3, 4, 4, 5]), np.array([1, 2, 2, 2, 2, 3]))
+    coverage = selection_coverage(
+        START,
+        expected,
+        np.array([True, True, True, False, True]),
+        forecast,
+        np.array([12, np.nan, np.inf, 14, 14, 15]),
+    )
+    assert coverage["rejection_reason"] == "selection_key_mismatch"
+    assert coverage["expected"] == 5 and coverage["available"] == 4
+    assert coverage["finite"] == 1 and coverage["scored"] == 1
+    assert coverage["missing"] == coverage["duplicate"] == coverage["unexpected"] == 1
+    assert coverage["nonfinite"] == 2
+    assert coverage["by_horizon"][1]["missing"] == 1
+    assert coverage["by_horizon"][2]["nonfinite"] == 2
+    assert coverage["by_horizon"][3]["unexpected"] == 1
+    assert {row["reason"] for row in coverage["affected_keys"]} == {
+        "undefined_target",
+        "nonfinite_prediction",
+        "missing_forecast_key",
+        "duplicate_key",
+        "unexpected_key",
+    }
+    assert (
+        selection_coverage(START, expected, np.ones(5, dtype=bool), expected, np.ones(5))[
+            "rejection_reason"
+        ]
+        is None
+    )
+    reversed_keys = expected.subset(slice(None, None, -1))
+    reordered = selection_coverage(
+        START, expected, np.ones(5, dtype=bool), reversed_keys, np.ones(5)
+    )
+    assert reordered["rejection_reason"] == "selection_key_mismatch"
+    assert reordered["scored"] == 5 and not reordered["order_matches"]
+
+
+def test_ranking_loss_uses_only_eligible_aligned_rows():
+    targets = np.array([359.0, np.nan, 20.0])
+    predictions = np.array([1.0, np.nan, 25.0])
+    eligible = np.isfinite(targets)
+    assert np.isnan(selection_loss(DIRECTION, targets, predictions))
+    manual = (2**2 + 5**2) / 2
+    assert _ranking_loss(DIRECTION, targets, predictions, eligible) == manual
+    targets[1] = 270
+    predictions[1] = 90
+    assert _ranking_loss(DIRECTION, targets, predictions, eligible) == manual
+
+
+def test_direction_diagnostics_distinguish_calm_zero_vector_and_nonfinite():
+    keys = Keys(np.arange(5), np.array([1, 1, 2, 2, 3]))
+    vectors = np.array([[1, 0], [1e-10, 0], [np.nan, 0], [0, 1], [0, 1]])
+    targets = np.array([1, 2, 3, 4, np.nan])
+    speed = np.array([0.5, 5, 5, 5, 5])
+    observed, _ = constrain(DIRECTION, vectors, speed=speed)
+    coverage = selection_coverage(
+        START,
+        keys,
+        np.isfinite(targets),
+        keys,
+        observed,
+        undefined=undefined_direction(vectors, speed),
+    )
+    assert coverage["rejection_reason"] == "incomplete_finite_selection_coverage"
+    assert coverage["physically_undefined"] == 2
+    assert coverage["nonfinite"] == coverage["undefined_target"] == 1
+    assert coverage["finite"] == 2 and coverage["scored"] == 1
+    assert [row["reason"] for row in coverage["affected_keys"]] == [
+        "calm_wind",
+        "near_zero_vector",
+        "nonfinite_prediction",
+        "undefined_target",
+    ]
+    # Candidate selection supplies no predicted speed, so calm alone cannot reject it.
+    screened, _ = constrain(DIRECTION, vectors)
+    selection = selection_coverage(
+        START,
+        keys,
+        np.isfinite(targets),
+        keys,
+        screened,
+        undefined=undefined_direction(vectors),
+    )
+    assert selection["physically_undefined"] == 1
+    assert selection["scored"] == 2
+
+
+@pytest.mark.parametrize(
+    ("case", "rejection"),
+    [
+        ("masked_target", None),
+        ("zero_vector", "incomplete_finite_selection_coverage"),
+        ("nonfinite", "incomplete_finite_selection_coverage"),
+        ("empty_target", "no_eligible_targets"),
+    ],
+)
+def test_candidate_ranking_retains_diagnostics_and_requires_verified_publication(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    case,
+    rejection,
+):
+    grid = grid_fixture(340)
+    protocol = EvaluationProtocol(
+        *(
+            Split(name, START + start * HOUR, START + end * HOUR)
+            for name, start, end in (
+                ("train", 0, 120),
+                ("calibration", 120, 180),
+                ("selection", 180, 240),
+                ("validation", 240, 300),
+                ("test", 300, 340),
+            )
+        )
+    )
+    grid.targets[DIRECTION][181] = np.nan
+    if case == "empty_target":
+        grid.targets[DIRECTION][180:240] = np.nan
+    monkeypatch.setattr(forest_report, "PROTOCOL", protocol)
+    monkeypatch.setattr(forest_report, "CONFIGS", (SMALL, SMALL))
+    monkeypatch.setattr(
+        forest_report,
+        "candidate_plan",
+        lambda: {
+            DIRECTION: ("compact", "expanded"),
+        },
+    )
+    monkeypatch.setattr(
+        forest_report,
+        "load_archive",
+        lambda *_: (
+            {"records": []},
+            "fixture",
+            START,
+        ),
+    )
+    monkeypatch.setattr(forest_report, "archive_reference", lambda *_: {})
+    monkeypatch.setattr(
+        forest_report,
+        "resolve",
+        lambda *a, **kw: SimpleNamespace(
+            check=lambda *_: None, reference={"predictions_sha256": "fixture-digest"}
+        ),
+    )
+    monkeypatch.setattr(forest_report, "proxy_targets", lambda *_: ({}, {}))
+    monkeypatch.setattr(forest_report, "build_grid", lambda *_: grid)
+    if rejection is not None:
+        monkeypatch.setattr(forest_report, "stage_at", lambda *_: pytest.fail("publication staged"))
+    else:
+
+        def fail_dump(_, path, **kwargs):
+            path.write_bytes(b"incomplete fixture model")
+            raise OSError("fixture model serialization failed")
+
+        monkeypatch.setattr(forest_report.joblib, "dump", fail_dump)
+        monkeypatch.setattr(forest_report, "publish", lambda *a, **kw: pytest.fail("published"))
+    actual_fit = forest_report.fit_forest
+
+    def fit(*args, **kwargs):
+        model = actual_fit(*args, **kwargs)
+        predict = model.predict
+
+        def predict_fixture(values):
+            result = predict(values)
+            if case == "zero_vector":
+                result[1] = [0, 0]
+            elif case == "nonfinite":
+                result[1] = [np.nan, 0]
+            return result
+
+        model.predict = predict_fixture
+        return model
+
+    monkeypatch.setattr(forest_report, "fit_forest", fit)
+    output = tmp_path / "generations"
+    diagnostics = tmp_path / "diagnostics"
+    assert (
+        forest_report.main(
+            [
+                "--history",
+                str(tmp_path / "archive" / "history.json"),
+                "--manifest",
+                str(tmp_path / "archive" / "manifest.json"),
+                "--output-dir",
+                str(output),
+                "--diagnostics-dir",
+                str(diagnostics),
+            ]
+        )
+        == 1
+    )
+    if rejection is None:
+        assert output.is_dir() and not list(output.iterdir())
+    else:
+        assert not output.exists()
+    [journal] = diagnostics.glob("selection-*.jsonl")
+    events = [json.loads(row) for row in journal.read_text(encoding="utf-8").splitlines()]
+    finished = [event for event in events if event["event"] == "candidate_finished"]
+    assert [(event["output"], event["candidate"], event["order"]) for event in finished] == [
+        (DIRECTION, "compact", 1),
+        (DIRECTION, "expanded", 2),
+    ]
+    selected = [event for event in events if event["event"] == "candidate_selected"]
+    for event in finished:
+        assert event["fit_status"] == "completed"
+        assert event["attempted_fits"] == event["completed_fits"] == 1
+        assert event["status"] == ("eligible" if rejection is None else "rejected")
+        coverage = event["coverage"]
+        assert coverage["physically_undefined"] == int(case == "zero_vector")
+        assert coverage["nonfinite"] == int(case == "nonfinite")
+        assert coverage["eligible"] - coverage["scored"] == int(
+            case in {"zero_vector", "nonfinite"}
+        )
+        assert coverage["rejection_reason"] == rejection
+        assert coverage["by_horizon"]["1"]["undefined_target"] >= 1
+        if case == "empty_target":
+            assert coverage["eligible"] == coverage["scored"] == 0
+    assert events[-1]["status"] == "incomplete"
+    if rejection is None:
+        assert [row["candidate"] for row in selected] == ["compact"]
+        assert np.isfinite(selected[0]["selection_loss"])
+        assert "fixture model serialization failed" in capsys.readouterr().err
+    else:
+        assert not selected
+        assert DIRECTION in capsys.readouterr().err
+
+
+def test_estimator_failure_records_attempt_and_error():
+    events = []
+    log = FitLog(events.append)
+
+    def fail(*args):
+        raise ValueError("fixture estimator failure")
+
+    with pytest.raises(ValueError, match="fixture estimator failure"):
+        log.fit(SimpleNamespace(fit=fail), np.ones((1, 1)), np.ones(1), "fixture compact")
+    assert len(log.entries) == 1
+    assert [event["status"] for event in events] == ["started", "failed"]
+    assert events[-1]["error_type"] == "ValueError"

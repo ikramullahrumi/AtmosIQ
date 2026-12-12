@@ -22,6 +22,7 @@ PRIMARY_ROWS = 60_000
 PRECIP = "precipitation"
 UV = "uv_index"
 SPEED = "wind_speed_10m"
+MIN_DIRECTION_NORM = 1e-8
 CONFIGS = (
     {"n_estimators": 36, "max_depth": 11, "min_samples_leaf": 20, "max_features": 0.5},
     {"n_estimators": 64, "max_depth": 15, "min_samples_leaf": 12, "max_features": 0.65},
@@ -138,19 +139,28 @@ class PeakMemory:
 
 
 class FitLog:
-    def __init__(self):
+    def __init__(self, emit=None):
         self.entries = []
+        self.emit = emit
 
     def fit(self, estimator, x: np.ndarray, y: np.ndarray, label: str):
         if len(self.entries) >= FIT_LIMIT:
             raise ValueError("forest fit budget exhausted")
-        entry = {"fit": label, "rows": len(y), "columns": x.shape[1]}
+        entry = {"fit": label, "rows": len(y), "columns": x.shape[1], "status": "started"}
         self.entries.append(entry)
+        if self.emit is not None:
+            self.emit({"event": "estimator_fit", **entry})
         start = perf_counter()
         try:
             estimator.fit(x, y)
+            entry["status"] = "completed"
+        except (Exception, KeyboardInterrupt) as error:
+            entry.update(status="failed", error_type=type(error).__name__, error=str(error))
+            raise
         finally:
             entry["seconds"] = perf_counter() - start
+            if self.emit is not None:
+                self.emit({"event": "estimator_fit", **entry})
 
 
 def positive_probability(estimator, x: np.ndarray) -> np.ndarray:
@@ -240,7 +250,7 @@ def constrain(
         sine, cosine = values.T
         norm = np.hypot(sine, cosine)
         angle = np.mod(np.degrees(np.arctan2(sine, cosine)), 360)
-        good = np.isfinite(norm) & (norm > 1e-8)
+        good = np.isfinite(norm) & (norm > MIN_DIRECTION_NORM)
         if speed is not None:
             good &= np.isfinite(speed) & (speed >= CALM_WIND_LIMIT)
         return np.where(good, np.where(angle == 360, 0, angle), np.nan), ~good
