@@ -1,5 +1,7 @@
 # Lahore Random Forest forecasting
 
+The reported historical results use `lahore-retrospective-v1`. The commands below run the [versioned scientific protocol](evaluation-protocol.md) and produce a separate generation.
+
 This milestone evaluates all eight outputs at horizons +1 through +24 under the retrospective proxy-target policy. Forecast accuracy here measures agreement with archived ERA5, CAMS and GFS products. Historical publication times, independent target validation and verified operational performance remain unresolved. [Proxy policy and baselines](baseline-forecasting.md) · [SARIMAX benchmarks](sarimax-forecasting.md) · [Issue #14](https://github.com/ikramullahrumi/AtmosIQ/issues/14)
 
 ## Features and forecast design
@@ -57,7 +59,7 @@ Ruff, Git whitespace checks and all 73 tests passed. The local reload test emitt
 
 ## Fit and evaluate a new generation
 
-Use Python 3.13 with the `forest` extra, the preserved archive and a [verified SARIMAX generation](benchmark-artifacts.md). To use the preserved SARIMAX artifacts, adopt them first and pass the adoption directory to `--benchmarks`. This command runs offline with the default cap of 60,000 pooled rows per output. An explicit `--rows` override remains bounded by 120,000.
+Use Python 3.13 with the `forest` extra, the preserved archive and a [verified SARIMAX generation](benchmark-artifacts.md). Pass the SARIMAX generation produced under the same protocol and pin its ID with `--benchmark-id`. This command runs offline with the default cap of 60,000 pooled rows per output. An explicit `--rows` override remains bounded by 120,000.
 
 Run from the repository root in the activated Python environment. In POSIX shells, replace the PowerShell environment assignments with `export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1` and use a backslash for line continuation.
 
@@ -67,7 +69,7 @@ $env:OMP_NUM_THREADS = '1'
 python -m atmosiq.forest_report `
     --history artifacts/lahore-full/dataset.json `
     --manifest artifacts/lahore-full/audit/manifest.json `
-    --benchmarks artifacts/reproduction/sarimax --output-dir artifacts/reproduction/random-forest
+    --benchmarks artifacts/scientific-v2/sarimax --output-dir artifacts/scientific-v2/random-forest
 ```
 
 The published generation contains the serialized `model.joblib`, `validation.json` and `validation-predictions.csv.gz`. The report includes configuration, feature schema, dependency versions, archive and artifact SHA-256 checksums, chronological boundaries and reload evidence. The model bundle keeps the imputers, ordered feature names and fitted tree estimators for future SHAP TreeExplainer use. Explain the underlying classifier separately from the calibrated probability. Feature importance measures model behavior and does not establish causation. Joblib artifacts should be loaded only from the trusted run. [TreeExplainer](https://shap.readthedocs.io/en/latest/generated/shap.TreeExplainer.html) · [Model persistence](https://scikit-learn.org/stable/model_persistence.html)

@@ -14,20 +14,26 @@ import numpy as np
 from atmosiq.baselines import POLICY_VERSION, issue_hours, proxy_targets
 from atmosiq.benchmarks import archive_reference, publish, resolve, stage_at
 from atmosiq.domain import RAIN_EVENT_MM
-from atmosiq.evaluation import DIRECTION, RAIN, ForecastKey, aggregate_horizons, evaluate_group
+from atmosiq.evaluation import (
+    DIRECTION,
+    RAIN,
+    ForecastKey,
+    evaluate_group,
+    scientific_summary,
+    selection_loss,
+)
 from atmosiq.ingestion.storage import write_snapshot
+from atmosiq.protocol import PROTOCOL, ExperimentBudget, select_candidate
 from atmosiq.sarimax import (
     CHANNELS,
     MAX_CANDIDATES,
     MAX_ITERATIONS,
-    PRECIPITATION,
     SPEED,
     STEPS,
     WIND_COS,
     WIND_SIN,
     bearings,
     candidate_orders,
-    choose_candidate,
     constrain,
     diagnostics,
     fit_candidate,
@@ -35,12 +41,10 @@ from atmosiq.sarimax import (
     predict,
     proxy_series,
 )
-from atmosiq.targets import HORIZONS, OUTPUTS, SPLITS, load_archive
+from atmosiq.solar import constrain_uv
+from atmosiq.targets import HORIZONS, OUTPUTS, Split, load_archive
 from atmosiq.time import HOUR, timestamp, utc_key
 
-TRAIN, VALIDATION, _ = SPLITS
-SCREEN_HOURS = 7 * 24
-PILOT = ("us_aqi", PRECIPITATION, WIND_SIN)
 BUDGET_SECONDS = 30 * 60
 MODELS = ("sarimax", "climatology", "persistence")
 PARITY_RTOL = 1e-9
@@ -48,106 +52,87 @@ PARITY_ATOL = 1e-11
 
 
 def research_inputs(snapshot: dict, acquired) -> tuple[dict, dict]:
-    dev = [row for row in snapshot["records"] if timestamp(row["timestamp_utc"]) < VALIDATION.end]
+    dev = [
+        row for row in snapshot["records"] if timestamp(row["timestamp_utc"]) < PROTOCOL.test.start
+    ]
     return proxy_targets({**snapshot, "records": dev}, acquired, acquired)
 
 
-def select_models(train: dict, validation: dict, train_exog: np.ndarray, val_exog: np.ndarray):
+def _uv_constraint(values, start):
+    for index, horizon_index in zip(*np.where(np.isfinite(values)), strict=True):
+        valid = start + (int(index) + int(horizon_index) + 1) * HOUR
+        values[index, horizon_index] = constrain_uv(float(values[index, horizon_index]), valid)
+
+
+def select_models(
+    train, state_data, train_exog, state_exog, *, selection, state_start, budget=None
+):
+    budget = budget or ExperimentBudget(BUDGET_SECONDS)
     findings = {channel: diagnostics(channel, train[channel]) for channel in CHANNELS}
-    attempts = {channel: [] for channel in CHANNELS}
-    eligible = {channel: [] for channel in CHANNELS}
-    origins, horizons = np.indices((SCREEN_HOURS, STEPS))
-    target_indices = origins + horizons + 1
-    within = target_indices < SCREEN_HOURS
+    plan = {
+        channel: tuple(sorted(candidate_orders(findings[channel]["suggested_d"]), key=sum))
+        for channel in CHANNELS
+    }
+    start = (selection.start - state_start) // HOUR
+    stop = (selection.end - state_start) // HOUR
+    origins, steps = np.indices((stop - start, STEPS))
+    indices = start + origins + steps + 1
+    within = indices < stop
+    attempts = {}
+    fits = {}
 
-    def attempt(channel: str, order: tuple[int, int, int], *, pilot: bool = False):
-        begin = perf_counter()
-        try:
-            artifact, summary = fit_candidate(channel, train[channel], train_exog, order)
-        except (ValueError, np.linalg.LinAlgError, FloatingPointError) as error:
-            artifact = None
-            summary = {
-                "order": order,
-                "fit_seconds": perf_counter() - begin,
-                "iterations": None,
-                "converged": False,
-                "finite_fit": False,
-                "warnings": [str(error)],
-            }
-        summary["pilot"] = pilot
-        attempts[channel].append(summary)
-        if artifact is None:
-            return
-        started = perf_counter()
-        try:
-            raw = predict(
-                channel,
-                artifact,
-                validation[channel][:SCREEN_HOURS],
-                val_exog[: SCREEN_HOURS + STEPS],
-            )
-            values, _ = constrain(channel, raw, artifact)
-        except (ValueError, np.linalg.LinAlgError, FloatingPointError) as error:
-            summary["screen_failure"] = str(error)
-            return
-        target = validation[channel][target_indices]
-        eligible_keys = within & np.isfinite(target)
-        scored = eligible_keys & np.isfinite(values)
-        summary.update(
-            screen_seconds=perf_counter() - started,
-            screen_eligible=int(eligible_keys.sum()),
-            screen_scored=int(scored.sum()),
-        )
-        if np.any(scored) and np.array_equal(eligible_keys, scored):
-            summary["screen_mse"] = float(np.mean((target[scored] - values[scored]) ** 2))
-            if np.isfinite(summary["screen_mse"]):
-                eligible[channel].append((artifact, summary))
+    for channel, orders in plan.items():
+        attempts[channel] = {}
+        fits[channel] = {}
+        target = state_data[channel][np.minimum(indices, stop - 1)]
+        eligible = within & np.isfinite(target)
+        for order in orders:
+            budget.check()
+            try:
+                artifact, summary = fit_candidate(channel, train[channel], train_exog, order)
+                if artifact is not None:
+                    raw = predict(
+                        channel, artifact, state_data[channel][:stop], state_exog[: stop + STEPS]
+                    )
+                    values, _ = constrain(channel, raw[start:stop], artifact)
+                    if channel == "uv_index":
+                        _uv_constraint(values, selection.start)
+                    scored = eligible & np.isfinite(values)
+                    summary.update(
+                        screen_eligible=int(eligible.sum()), screen_scored=int(scored.sum())
+                    )
+                    if scored.any() and np.array_equal(eligible, scored):
+                        summary["screen_mse"] = selection_loss(
+                            channel, target[scored], values[scored]
+                        )
+                        fits[channel][order] = artifact
+            except (ValueError, np.linalg.LinAlgError, FloatingPointError) as error:
+                summary = {"order": order, "failure": str(error)}
+            attempts[channel][order] = summary
+            budget.check()
 
-    for channel in PILOT:
-        attempt(channel, candidate_orders(findings[channel]["suggested_d"])[0], pilot=True)
-    pilots = [attempts[channel][0] for channel in PILOT]
-    fit_estimate = max(item["fit_seconds"] for item in pilots)
-    screen_estimate = max(item.get("screen_seconds", 0) for item in pilots)
-    projected = (fit_estimate + screen_estimate) * len(CHANNELS) * MAX_CANDIDATES
-    projected += screen_estimate * len(CHANNELS) * len(val_exog) / SCREEN_HOURS
-    limit = 2 if projected > BUDGET_SECONDS else MAX_CANDIDATES
-    print(
-        f"Pilot projected {projected:.1f}s for fitting and rolling forecasts. "
-        f"Up to {limit} fits per series.",
-        flush=True,
-    )
     models = {}
-    for channel in CHANNELS:
-        orders = candidate_orders(findings[channel]["suggested_d"])[:limit]
-        for order in orders[int(channel in PILOT) :]:
-            attempt(channel, order)
-        try:
-            models[channel], winner = choose_candidate(eligible[channel])
-        except ValueError as error:
-            raise ValueError(f"{channel}: {error}: {attempts[channel]}") from error
-        winner["selected"] = True
-        print(f"Selected {channel}: {winner['order']} ({len(attempts[channel])} fits)", flush=True)
+    for channel, orders in plan.items():
+        winner = select_candidate(
+            orders, {order: row.get("screen_mse") for order, row in attempts[channel].items()}
+        )
+        models[channel] = fits[channel][winner]
+        attempts[channel][winner]["selected"] = True
     return (
         models,
         findings,
         {
-            "candidate_limit": len(CHANNELS) * MAX_CANDIDATES,
-            "pilot_fits": len(pilots),
+            "status": "complete",
+            "budget_seconds": BUDGET_SECONDS,
             "total_fits": sum(map(len, attempts.values())),
-            "projected_fit_and_filter_seconds": projected,
-            "summed_fit_seconds": sum(
-                item["fit_seconds"] for group in attempts.values() for item in group
-            ),
-            "summed_screen_seconds": sum(
-                item.get("screen_seconds", 0) for group in attempts.values() for item in group
-            ),
-            "attempts": attempts,
+            "candidate_limit": len(CHANNELS) * MAX_CANDIDATES,
+            "attempts": {channel: list(rows.values()) for channel, rows in attempts.items()},
         },
     )
 
 
 def validation_predictions(
-    models: dict, validation: dict, calendar: np.ndarray
+    models: dict, validation: dict, calendar: np.ndarray, *, state_start=None
 ) -> tuple[dict, dict]:
     values, changes = {}, {}
     for channel in CHANNELS:
@@ -155,6 +140,11 @@ def validation_predictions(
         raw = predict(channel, artifact, validation[channel], calendar)
         values[channel], changes[channel] = constrain(channel, raw, artifact)
     values[DIRECTION] = bearings(values.pop(WIND_SIN), values.pop(WIND_COS), values[SPEED])
+    if state_start is not None:
+        uv = values["uv_index"]
+        original = uv.copy()
+        _uv_constraint(uv, state_start)
+        changes["uv_index"] |= np.isfinite(original) & (uv != original)
     return values, changes
 
 
@@ -174,7 +164,9 @@ def _rain_calibration(bins: dict[int, list]) -> list[dict]:
     ]
 
 
-def score_validation(targets: dict, values: dict, changes: dict, baseline_rows, writer) -> dict:
+def score_validation(
+    targets: dict, values: dict, changes: dict, baseline_rows, writer, *, comparison
+) -> dict:
     outputs = {}
     writer.writerow(
         [
@@ -194,7 +186,7 @@ def score_validation(targets: dict, values: dict, changes: dict, baseline_rows, 
             references = {}
             predictions = {model: {} for model in MODELS}
             clip_count = 0
-            for index, hour in enumerate(issue_hours(VALIDATION, horizon)):
+            for index, hour in enumerate(issue_hours(comparison, horizon)):
                 key = ForecastKey(hour, output, horizon)
                 issue, valid = utc_key(hour), utc_key(key.valid_time)
                 base = next(baseline_rows, None)
@@ -220,7 +212,7 @@ def score_validation(targets: dict, values: dict, changes: dict, baseline_rows, 
                 for name in MODELS[1:]:
                     predictions[name][key] = float(base[name]) if base[name] else None
                 writer.writerow([*identity, target, *(predictions[name][key] for name in MODELS)])
-            scores = evaluate_group(output, horizon, references, predictions)
+            scores = evaluate_group(output, horizon, references, predictions, scientific=True)
             metric = "brier" if output == RAIN else "rmse"
             model = scores["models"]["sarimax"]
             scores["constraint_adjustments"] = clip_count
@@ -234,19 +226,6 @@ def score_validation(targets: dict, values: dict, changes: dict, baseline_rows, 
                 )
                 for name in MODELS[1:]
             }
-            if output == PRECIPITATION:
-                scores["strata"] = {}
-                for label, wet in (("wet", True), ("dry", False)):
-                    cohort = {
-                        key: y for key, y in references.items() if y is not None and (y > 0) == wet
-                    }
-                    restricted = {
-                        name: {key: pred[key] for key in cohort}
-                        for name, pred in predictions.items()
-                    }
-                    scores["strata"][label] = evaluate_group(output, horizon, cohort, restricted)[
-                        "paired"
-                    ]
             if output == RAIN:
                 local_bins = {}
                 for key, target in references.items():
@@ -258,7 +237,7 @@ def score_validation(targets: dict, values: dict, changes: dict, baseline_rows, 
                     rain_bins.setdefault(bucket, []).append((prob, target))
                 scores["calibration"] = _rain_calibration(local_bins)
             horizons[horizon] = scores
-        aggregate = aggregate_horizons(horizons)
+        aggregate = scientific_summary(horizons)
         metric = "brier" if output == RAIN else "rmse"
         aggregate["paired_percent_improvement"] = {
             name: _score_delta(
@@ -292,8 +271,12 @@ def write_validation(
     write_snapshot(path, {"config": config, "eligibility": matrix, "models": models})
     loaded = json.loads(path.read_text(encoding="utf-8"))["models"]
     started = perf_counter()
-    values, changes = validation_predictions(loaded, validation, calendar)
-    expected, expected_changes = validation_predictions(models, validation, calendar)
+    state_start = PROTOCOL.state_window.start
+    offset = (PROTOCOL.comparison.start - state_start) // HOUR
+    values, changes = validation_predictions(loaded, validation, calendar, state_start=state_start)
+    expected, expected_changes = validation_predictions(
+        models, validation, calendar, state_start=state_start
+    )
     for output in OUTPUTS:
         np.testing.assert_allclose(
             values[output], expected[output], rtol=PARITY_RTOL, atol=PARITY_ATOL, equal_nan=True
@@ -309,7 +292,12 @@ def write_validation(
         ) as forecasts,
     ):
         scores = score_validation(
-            targets, values, changes, baseline_rows, csv.writer(forecasts, lineterminator="\n")
+            targets,
+            {name: data[offset:] for name, data in values.items()},
+            {name: flags[offset:] for name, flags in changes.items()},
+            baseline_rows,
+            csv.writer(forecasts, lineterminator="\n"),
+            comparison=PROTOCOL.comparison,
         )
     runtime["validation_scoring_seconds"] = perf_counter() - started
     runtime["elapsed_seconds"] = perf_counter() - start
@@ -321,7 +309,7 @@ def write_validation(
             "diagnostics": findings,
             "runtime": runtime,
             "model_artifact_bytes": path.stat().st_size,
-            "reloaded_model_verified_origins_per_output": len(values[RAIN]),
+            "reloaded_model_verified_origins_per_output": len(values[RAIN]) - offset,
             "reload_parity": {"rtol": PARITY_RTOL, "atol": PARITY_ATOL},
             "validation": scores,
         },
@@ -332,9 +320,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--history", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--baselines", type=Path, default=Path("artifacts/baselines"))
+    parser.add_argument("--baselines", type=Path, default=Path("artifacts/scientific-v2/baselines"))
     parser.add_argument("--baseline-id", help="pin a verified baseline generation")
-    parser.add_argument("--output-dir", type=Path, default=Path("artifacts/sarimax"))
+    parser.add_argument("--output-dir", type=Path, default=Path("artifacts/scientific-v2/sarimax"))
     args = parser.parse_args(argv)
     start = perf_counter()
     try:
@@ -350,16 +338,23 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("archive manifest needs a completed acquisition")
         archive = archive_reference(args.manifest, digest, acquired)
         baseline = resolve(args.baselines, "baselines", expected_id=args.baseline_id)
-        splits = {
-            split.name: {"start_utc": utc_key(split.start), "end_exclusive_utc": utc_key(split.end)}
-            for split in SPLITS
-        }
-        baseline.check(archive, splits)
+        protocol = PROTOCOL.config()
+        baseline.check(archive, protocol["splits"], protocol["evaluation_protocol"])
         targets, matrix = research_inputs(snapshot, acquired)
-        train, validation = proxy_series(targets, TRAIN), proxy_series(targets, VALIDATION)
-        train_exog = fourier(TRAIN.start, (TRAIN.end - TRAIN.start) // HOUR)
-        val_exog = fourier(VALIDATION.start, (VALIDATION.end - VALIDATION.start) // HOUR + STEPS)
-        models, findings, runtime = select_models(train, validation, train_exog, val_exog)
+        # The first archive timestamp has no eligible +1 training origin.
+        fitting = Split("train", PROTOCOL.fit.start + HOUR, PROTOCOL.fit.end)
+        state = PROTOCOL.state_window
+        train, validation = proxy_series(targets, fitting), proxy_series(targets, state)
+        train_exog = fourier(fitting.start, (fitting.end - fitting.start) // HOUR)
+        val_exog = fourier(state.start, (state.end - state.start) // HOUR + STEPS)
+        models, findings, runtime = select_models(
+            train,
+            validation,
+            train_exog,
+            val_exog,
+            selection=PROTOCOL.selection,
+            state_start=state.start,
+        )
         config = {
             "format_version": 1,
             "family": "SARIMAX",
@@ -368,8 +363,9 @@ def main(argv: list[str] | None = None) -> int:
             "archive_acquired_by_utc": acquired.isoformat(),
             "track": "retrospective",
             "final_test": "sealed",
-            "splits": splits,
-            "screen_end_exclusive_utc": utc_key(VALIDATION.start + SCREEN_HOURS * HOUR),
+            **protocol,
+            "initial_training_target_utc": utc_key(fitting.start),
+            "state_replay_start_utc": utc_key(state.start),
             "fourier": {"period_hours": 24, "harmonics": [1, 2], "phase_timezone": "Asia/Karachi"},
             "max_fit_iterations": MAX_ITERATIONS,
             "rain_threshold_mm": RAIN_EVENT_MM,
@@ -392,6 +388,9 @@ def main(argv: list[str] | None = None) -> int:
                 start,
             )
             identity = publish(output, stage, "sarimax", archive, comparison=baseline)
+    except KeyboardInterrupt:
+        print("Incomplete experiment: SARIMAX run interrupted", file=sys.stderr)
+        return 130
     except (KeyError, OSError, ValueError, AssertionError) as error:
         print(f"AtmosIQ SARIMAX report failed: {error}", file=sys.stderr)
         return 1

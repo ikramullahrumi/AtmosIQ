@@ -8,6 +8,7 @@ from statsmodels.tsa.statespace.sarimax import SARIMAX
 from atmosiq import sarimax_report as report
 from atmosiq.evaluation import DIRECTION, RAIN
 from atmosiq.ingestion.operational import HOUR
+from atmosiq.protocol import ExperimentBudget, IncompleteExperiment
 from atmosiq.sarimax import (
     CHANNELS,
     PRECIPITATION,
@@ -15,15 +16,27 @@ from atmosiq.sarimax import (
     STEPS,
     FilterState,
     bearings,
-    choose_candidate,
     constrain,
+    fit_candidate,
     fourier,
     regressors,
     rolling,
 )
-from atmosiq.targets import OUTPUTS, SPLITS
+from atmosiq.targets import OUTPUTS, SPLITS, Split
 
 ORIGIN = datetime(2026, 6, 1, tzinfo=UTC)
+
+
+def test_precipitation_fit_uses_plain_inverse_and_contiguous_residual_diagnostics():
+    values = np.random.default_rng(21).gamma(1.5, 0.2, 180)
+    values[100:110] = np.nan
+    artifact, report = fit_candidate(PRECIPITATION, values, fourier(ORIGIN, 180), (0, 0, 0))
+    assert report["converged"]
+    assert artifact["seasonal_order"] == [0, 0, 0, 0]
+    assert artifact["precipitation_correction"] == {"factor": 1.0, "method": "uncorrected expm1"}
+    assert report["residuals"]["count"] == 146
+    assert report["residuals"]["acf_contiguous_hours"] == 76
+    assert len(report["residuals"]["acf_lags_0_to_24"]) == 25
 
 
 @pytest.mark.parametrize("order", [(0, 0, 0), (1, 0, 0), (1, 1, 1)])
@@ -82,7 +95,7 @@ def test_physical_constraints_and_wind_masks():
     assert directions[0] == 0 and 359 < directions[1] < 360 and np.isnan(directions[2:]).all()
 
 
-def test_candidate_fallback_uses_only_training_and_counts_pilot(monkeypatch):
+def test_candidate_plan_uses_only_training_and_fixed_order(monkeypatch):
     train = {channel: np.ones(300) for channel in CHANNELS}
     validation = {channel: np.ones(200) * 0.5 for channel in CHANNELS}
     calls = []
@@ -108,14 +121,34 @@ def test_candidate_fallback_uses_only_training_and_counts_pilot(monkeypatch):
         "predict",
         lambda channel, artifact, values, calendar: np.full((len(values), STEPS), 0.5),
     )
-    models, _, runtime = report.select_models(
-        train, validation, fourier(ORIGIN, 300), fourier(ORIGIN, 224)
-    )
+    args = train, validation, fourier(ORIGIN, 300), fourier(ORIGIN, 224)
+    kwargs = {
+        "selection": Split("selection", ORIGIN + 30 * HOUR, ORIGIN + 198 * HOUR),
+        "state_start": ORIGIN,
+    }
+    models, _, runtime = report.select_models(*args, **kwargs)
+    plan = tuple(calls)
     assert len(calls) == runtime["total_fits"] == 27
-    assert len(set(calls)) == 27 and runtime["pilot_fits"] == 3
+    assert runtime["status"] == "complete"
+    assert plan[:3] == (
+        (CHANNELS[0], (0, 0, 0)),
+        (CHANNELS[0], (1, 0, 0)),
+        (CHANNELS[0], (1, 0, 1)),
+    )
+    assert len(set(calls)) == 27
+    for delay in (1, 4):
+        ticks = iter(i * delay for i in range(60))
+        calls.clear()
+        report.select_models(
+            *args, **kwargs, budget=ExperimentBudget(300, clock=lambda: next(ticks))
+        )
+        assert tuple(calls) == plan
     assert all(model["order"] == (0, 0, 0) for model in models.values())
-    with pytest.raises(ValueError, match="no converged"):
-        choose_candidate([])
+    ticks = iter((0, 1, 2, 3))
+    calls.clear()
+    with pytest.raises(IncompleteExperiment, match="elapsed limit"):
+        report.select_models(*args, **kwargs, budget=ExperimentBudget(3, clock=lambda: next(ticks)))
+    assert tuple(calls) == plan[:1]
 
 
 def test_validation_exposes_eight_outputs_and_keeps_final_test_out(monkeypatch):

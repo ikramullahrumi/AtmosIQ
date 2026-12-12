@@ -62,11 +62,14 @@ def transformed(channel: str, data: np.ndarray) -> np.ndarray:
     return np.log1p(data) if channel == PRECIPITATION else data
 
 
+def _longest_block(indices: np.ndarray) -> np.ndarray:
+    return max(np.split(indices, np.flatnonzero(np.diff(indices) > 1) + 1), key=len)
+
+
 def diagnostics(channel: str, raw: np.ndarray) -> dict:
     values = transformed(channel, raw)
     finite = np.flatnonzero(np.isfinite(values))
-    blocks = np.split(finite, np.flatnonzero(np.diff(finite) > 1) + 1)
-    indices = max(blocks, key=len)[-DIAGNOSTIC_HOURS:]
+    indices = _longest_block(finite)[-DIAGNOSTIC_HOURS:]
     sample = values[indices]
     result = {
         "training_hours": len(raw),
@@ -196,30 +199,6 @@ def rolling(state: FilterState, values: np.ndarray, exog: np.ndarray) -> np.ndar
     return forecasts
 
 
-def precipitation_correction(result, transformed_train: np.ndarray) -> dict:
-    """Check a smearing estimate on an early/late training-only residual diagnostic."""
-    fitted = np.asarray(result.fittedvalues, dtype=float)
-    indices = np.flatnonzero(np.isfinite(fitted) & np.isfinite(transformed_train))
-    indices = indices[24:]
-    if len(indices) < 96:
-        return {"factor": 1.0, "reason": "insufficient training residuals"}
-    early, late = np.split(indices, [len(indices) * 3 // 4])
-    factor = float(np.mean(np.exp(transformed_train[early] - fitted[early])))
-    observed = np.expm1(transformed_train[late])
-    plain = np.maximum(np.expm1(fitted[late]), 0)
-    corrected = np.maximum(np.exp(fitted[late]) * factor - 1, 0)
-    errors = [
-        float(np.sqrt(np.mean((predicted - observed) ** 2))) for predicted in (plain, corrected)
-    ]
-    return {
-        "factor": factor if errors[1] < errors[0] else 1.0,
-        "assessed_factor": factor,
-        "plain_rmse": errors[0],
-        "corrected_rmse": errors[1],
-        "assessment_hours": len(late),
-    }
-
-
 def fit_candidate(channel: str, train: np.ndarray, calendar: np.ndarray, order: tuple):
     started = perf_counter()
     values = transformed(channel, train)
@@ -238,7 +217,20 @@ def fit_candidate(channel: str, train: np.ndarray, calendar: np.ndarray, order: 
     }
     if not summary["converged"] or not finite:
         return None, summary
-    correction = precipitation_correction(result, values) if channel == PRECIPITATION else None
+    residuals = np.asarray(result.resid)[STEPS:]
+    finite = np.flatnonzero(np.isfinite(residuals) & np.isfinite(values[STEPS:]))
+    contiguous = residuals[_longest_block(finite)]
+    summary["residuals"] = {
+        "count": len(finite),
+        "mean": float(residuals[finite].mean()) if len(finite) else None,
+        "acf_contiguous_hours": len(contiguous),
+        "acf_lags_0_to_24": acf(contiguous, nlags=STEPS, fft=True).tolist()
+        if len(contiguous) > STEPS and np.ptp(contiguous) > 1e-12
+        else None,
+    }
+    correction = (
+        {"factor": 1.0, "method": "uncorrected expm1"} if channel == PRECIPITATION else None
+    )
     artifact = {
         "order": order,
         "seasonal_order": [0, 0, 0, 0],
@@ -264,7 +256,11 @@ def constrain(
 ) -> tuple[np.ndarray, np.ndarray]:
     values = predictions
     if channel == PRECIPITATION:
-        values = np.exp(predictions) * artifact["precipitation_correction"]["factor"] - 1
+        factor = artifact["precipitation_correction"]["factor"]
+        if artifact["precipitation_correction"].get("method") == "uncorrected expm1":
+            values = np.expm1(predictions)
+        else:
+            values = np.exp(predictions) * factor - 1
     if channel not in BOUNDS:
         return values, np.zeros(values.shape, dtype=bool)
     clipped = np.clip(values, *BOUNDS[channel])
@@ -276,10 +272,3 @@ def bearings(sine: np.ndarray, cosine: np.ndarray, speed: np.ndarray) -> np.ndar
     magnitude = np.hypot(sine, cosine)
     defined = np.isfinite(magnitude) & (magnitude > 1e-8) & (speed >= CALM_WIND_LIMIT)
     return np.where(defined, np.where(angle == 360, 0, angle), np.nan)
-
-
-def choose_candidate(candidates: list[tuple[dict, dict]]) -> tuple[dict, dict]:
-    """Require complete finite screening and prefer fewer coefficients on a tie."""
-    if not candidates:
-        raise ValueError("no converged candidate with complete screening coverage")
-    return min(candidates, key=lambda item: (item[1]["screen_mse"], len(item[0]["parameters"])))

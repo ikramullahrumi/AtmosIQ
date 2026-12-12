@@ -17,9 +17,8 @@ from atmosiq.targets import HORIZONS, OUTPUTS
 
 SEED = 20261211
 MAX_ROWS = 120_000
-FIT_LIMIT = 38
+FIT_LIMIT = 18
 PRIMARY_ROWS = 60_000
-PILOT_HORIZONS = (1, 6, 24)
 PRECIP = "precipitation"
 UV = "uv_index"
 SPEED = "wind_speed_10m"

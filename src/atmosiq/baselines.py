@@ -10,6 +10,7 @@ from atmosiq.domain import CALM_WIND_LIMIT, FIELDS, RAIN_EVENT_MM
 from atmosiq.evaluation import DIRECTION, RAIN, ForecastKey
 from atmosiq.features import CITY, LOCAL_TIME, Record, Track, circular_mean, physical_value
 from atmosiq.ingestion.providers.historical_sources import AQI, UV, WEATHER
+from atmosiq.protocol import origin_stop
 from atmosiq.targets import HORIZONS, OUTPUTS, SPLITS, Split, historical_labels
 from atmosiq.time import HOUR, utc_hour
 
@@ -77,14 +78,14 @@ def proxy_targets(snapshot: dict, acquired_at: datetime, archive_cutoff: datetim
 
 
 def issue_hours(split: Split, horizon: int):
-    hours = (split.end - split.start) // HOUR
-    return (split.start + i * HOUR for i in range(max(0, hours - horizon)))
+    hours = (origin_stop(split, horizon) - split.start) // HOUR
+    return (split.start + i * HOUR for i in range(hours))
 
 
-def proxy_counts(targets: dict) -> dict:
+def proxy_counts(targets: dict, *, splits: tuple[Split, ...] | None = None) -> dict:
     """Count eligible target keys and common-key persistence coverage, including held-out counts."""
     result = {}
-    for split in SPLITS:
+    for split in splits if splits is not None else SPLITS:
         counts = {output: {} for output in OUTPUTS}
         for horizon in HORIZONS:
             valid_times = [issue + horizon * HOUR for issue in issue_hours(split, horizon)]
@@ -146,10 +147,12 @@ class Climatology:
         }
 
 
-def fit_climatology(targets: dict, *, min_samples: int = MIN_SAMPLES) -> Climatology:
+def fit_climatology(
+    targets: dict, *, min_samples: int = MIN_SAMPLES, train: Split | None = None
+) -> Climatology:
     if type(min_samples) is not int or min_samples < 1:
         raise ValueError("minimum climatology samples must be a positive integer")
-    train = SPLITS[0]
+    train = train or SPLITS[0]
     bins = {output: defaultdict(list) for output in OUTPUTS}
     for valid in sorted(targets):
         if not train.start < valid < train.end:
