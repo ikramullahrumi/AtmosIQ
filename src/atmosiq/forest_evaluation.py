@@ -4,6 +4,8 @@ from math import isfinite
 
 import numpy as np
 
+from atmosiq.benchmarks import KEYS as KEY_COLUMNS
+from atmosiq.benchmarks import MODELS
 from atmosiq.evaluation import (
     RAIN,
     ForecastKey,
@@ -15,11 +17,6 @@ from atmosiq.forest_features import FeatureGrid
 from atmosiq.random_forest import UV, Keys
 from atmosiq.targets import HORIZONS, OUTPUTS
 from atmosiq.time import HOUR, utc_key
-
-MODEL = "random_forest"
-BENCHMARKS = ("climatology", "persistence", "sarimax")
-MODELS = (MODEL, *BENCHMARKS)
-KEY_COLUMNS = ("location", "output", "horizon_hours", "issue_hour_utc", "valid_time_utc")
 
 
 def rain_reliability(observed: np.ndarray, probabilities: np.ndarray) -> dict:
@@ -70,9 +67,13 @@ def score_validation(
     rain_variants: dict,
     benchmark_rows,
     writer,
+    *,
+    family: str = "random_forest",
 ) -> dict:
+    models = MODELS[family]
+    model, *benchmarks = models
     outputs = {}
-    writer.writerow([*KEY_COLUMNS, "proxy_target", *MODELS])
+    writer.writerow([*KEY_COLUMNS, "proxy_target", *models])
     solar_elevation = grid.target_feature("target_solar_elevation", keys.valid)
     deep_night = grid.night(keys.valid)
     for output in OUTPUTS:
@@ -83,7 +84,7 @@ def score_validation(
             mask = keys.horizon == horizon
             indices = np.flatnonzero(mask)
             references = {}
-            predictions = {name: {} for name in MODELS}
+            predictions = {name: {} for name in models}
             for index in indices:
                 issue = grid.start + int(keys.origin[index]) * HOUR
                 key = ForecastKey(issue, output, horizon)
@@ -102,18 +103,18 @@ def score_validation(
                     raise ValueError(f"saved benchmark target mismatch at {identity}")
                 prediction = values[output][index]
                 references[key] = target
-                predictions[MODEL][key] = float(prediction) if isfinite(prediction) else None
-                for name in BENCHMARKS:
+                predictions[model][key] = float(prediction) if isfinite(prediction) else None
+                for name in benchmarks:
                     predictions[name][key] = float(base[name]) if base[name] else None
-                writer.writerow([*identity, target, *(predictions[name][key] for name in MODELS)])
+                writer.writerow([*identity, target, *(predictions[name][key] for name in models)])
             result = evaluate_group(output, horizon, references, predictions, scientific=True)
             result["constraint_adjustments"] = int(adjustments[output][mask].sum())
             result["paired_percent_improvement"] = {
                 name: _delta(
-                    result["paired"][MODEL]["scores"][metric],
+                    result["paired"][model]["scores"][metric],
                     result["paired"][name]["scores"][metric],
                 )
-                for name in BENCHMARKS
+                for name in benchmarks
             }
             if output == UV:
                 daylight, night = solar_elevation[mask] >= 0, deep_night[mask]
@@ -146,10 +147,10 @@ def score_validation(
         aggregated = scientific_summary(horizons)
         aggregated["paired_percent_improvement"] = {
             name: _delta(
-                aggregated["paired"][MODEL]["scores"][metric]["mean"],
+                aggregated["paired"][model]["scores"][metric]["mean"],
                 aggregated["paired"][name]["scores"][metric]["mean"],
             )
-            for name in BENCHMARKS
+            for name in benchmarks
         }
         if output == RAIN:
             aggregated["calibration"] = {

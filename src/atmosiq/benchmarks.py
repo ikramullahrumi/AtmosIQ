@@ -34,13 +34,21 @@ MODELS = {
     "baselines": ("climatology", "persistence"),
     "sarimax": ("sarimax", "climatology", "persistence"),
     "random_forest": ("random_forest", "climatology", "persistence", "sarimax"),
+    "lstm": ("lstm", "random_forest", "climatology", "persistence", "sarimax"),
 }
 MODEL_FILES = {
     "baselines": "climatology.json",
     "sarimax": "model.json",
     "random_forest": "model.joblib",
+    "lstm": "model.json",
 }
-PARENTS = {"baselines": None, "sarimax": "baselines", "random_forest": "sarimax"}
+PARENTS = {
+    "baselines": None,
+    "sarimax": "baselines",
+    "random_forest": "sarimax",
+    "lstm": "random_forest",
+}
+LSTM_WEIGHTS = "weights.pt"
 KEYS = ("location", "output", "horizon_hours", "issue_hour_utc", "valid_time_utc")
 
 
@@ -200,6 +208,8 @@ def _id(manifest: dict) -> str:
 def _inspect(path: Path, family: str, files: dict) -> tuple[dict, dict]:
     model = MODEL_FILES[family]
     required = {model, PREDICTIONS, REPORT}
+    if family == "lstm":
+        required.add(LSTM_WEIGHTS)
     allowed = required | ({"validation.png"} if family == "baselines" else set())
     if not required <= files.keys() <= allowed or not all(map(_digest, files.values())):
         raise ValueError("invalid benchmark artifact file metadata")
@@ -217,9 +227,13 @@ def _inspect(path: Path, family: str, files: dict) -> tuple[dict, dict]:
     config = report["config"]
     _policy(config)
     if family != "baselines":
-        expected_family = {"sarimax": "SARIMAX", "random_forest": "Random Forest"}[family]
+        expected_family = {"sarimax": "SARIMAX", "random_forest": "Random Forest", "lstm": "LSTM"}[
+            family
+        ]
         if config["family"] != expected_family or config["format_version"] != 1:
             raise ValueError("benchmark report family or artifact schema differs from manifest")
+    if family == "lstm" and protocol_version(config) != SCIENTIFIC:
+        raise ValueError("LSTM benchmarks require scientific v2")
     scores = report["validation"]
     horizons = set(map(str, HORIZONS))
     if scores.keys() != OUTPUTS.keys() or any(
@@ -232,6 +246,11 @@ def _inspect(path: Path, family: str, files: dict) -> tuple[dict, dict]:
         saved = json.loads(contents[model])
         if saved.get("config") != config:
             raise ValueError("benchmark model configuration differs from the report")
+        if family == "lstm" and (
+            saved.get("weights_sha256") != files[LSTM_WEIGHTS]
+            or saved.get("feature_schema") != report.get("feature_schema")
+        ):
+            raise ValueError("LSTM model schema or weight digest differs from the report")
     return report, contents
 
 
@@ -263,6 +282,8 @@ def _describe(
         != comparison["predictions_sha256"]
     ):
         raise ValueError("incorrect comparison benchmark identity or prediction digest")
+    if family == "lstm" and config.get("parent_generation") != comparison:
+        raise ValueError("LSTM model configuration differs from the pinned parent")
     if origin not in ("native", "adopted_legacy"):
         raise ValueError("invalid benchmark publication origin")
     predictions = contents[PREDICTIONS]
@@ -321,6 +342,18 @@ def resolve(root: Path, family: str, *, expected_id: str | None = None) -> Bench
     if not _digest(expected_id):
         raise ValueError("invalid expected benchmark identity")
     return _verify(root / "runs" / expected_id, family, expected_id)
+
+
+def verify_ancestors(benchmark: Benchmark, root: Path) -> None:
+    """Validate every pinned ancestor without consulting a current pointer."""
+    config = benchmark.manifest["config"]
+    archive = benchmark.manifest["archive"]
+    while reference := benchmark.manifest["comparison"]:
+        family = reference["family"]
+        benchmark = resolve(root / family.replace("_", "-"), family, expected_id=reference["id"])
+        if benchmark.reference != reference:
+            raise ValueError(f"{family} ancestor digest differs from the pinned comparison")
+        benchmark.check(archive, config["splits"], protocol_version(config))
 
 
 @contextmanager
@@ -385,7 +418,9 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     adopt = commands.add_parser("adopt", help="publish an existing benchmark from trusted digests")
-    adopt.add_argument("--family", choices=MODELS, required=True)
+    adopt.add_argument(
+        "--family", choices=tuple(name for name in MODELS if name != "lstm"), required=True
+    )
     adopt.add_argument("--source", type=Path, required=True)
     adopt.add_argument("--output-dir", type=Path, required=True)
     adopt.add_argument(
@@ -402,7 +437,10 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "verify":
-            print(resolve(args.output_dir, args.family, expected_id=args.id).path)
+            benchmark = resolve(args.output_dir, args.family, expected_id=args.id)
+            if args.family == "lstm":
+                verify_ancestors(benchmark, args.output_dir.parent)
+            print(benchmark.path)
             return 0
         _, digest, acquired = load_archive(args.history, args.manifest)
         if acquired is None:
