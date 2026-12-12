@@ -7,7 +7,9 @@ from datetime import UTC, date, datetime
 from hashlib import sha256
 from pathlib import Path
 
-from atmosiq.ingestion.hourly import UtcWindow, utc_key
+from atmosiq.domain import FIELDS, RAIN_OCCURRENCE
+from atmosiq.domain import RAIN_EVENT_MM as RAIN_EVENT_MM
+from atmosiq.ingestion.hourly import UtcWindow
 from atmosiq.ingestion.providers.historical_sources import HISTORICAL_SOURCES, WEATHER
 from atmosiq.ingestion.providers.open_meteo import (
     HourlySource,
@@ -16,9 +18,9 @@ from atmosiq.ingestion.providers.open_meteo import (
     request_url,
 )
 from atmosiq.ingestion.storage import write_snapshot
+from atmosiq.time import utc_key
 
 CHUNK_DAYS = 7
-RAIN_EVENT_MM = 0.1
 
 
 def chunk_windows(window: UtcWindow) -> Iterator[UtcWindow]:
@@ -85,8 +87,8 @@ def collect_history(
         for field, (unit, _, _) in source.fields.items()
     }
     field_sources = {field: source.name for source in HISTORICAL_SOURCES for field in source.fields}
-    units["rain_event"] = "binary"
-    field_sources["rain_event"] = WEATHER.name
+    units[RAIN_OCCURRENCE] = FIELDS[RAIN_OCCURRENCE][0]
+    field_sources[RAIN_OCCURRENCE] = WEATHER.name
     rows = {hour: dict.fromkeys(units) for hour in hours}
     aligned_counts: Counter[str] = Counter()
     source_report = {}
@@ -138,7 +140,7 @@ def collect_history(
 
     for row in rows.values():
         if row["rain"] is not None:
-            row["rain_event"] = int(row["rain"] >= RAIN_EVENT_MM)
+            row[RAIN_OCCURRENCE] = int(row["rain"] >= RAIN_EVENT_MM)
 
     variable_report = {}
     for field, source_name in field_sources.items():

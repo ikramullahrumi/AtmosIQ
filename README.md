@@ -44,11 +44,11 @@ The command writes `artifacts/lahore-history.json` with one row per expected UTC
 
 Treat the sample as historical data for exploratory analysis. Check provider availability times before using any field as an issue-time forecast input. [Lahore historical coverage report](docs/lahore-historical-coverage.md)
 
-For multi-season diagnostics, station comparisons, and reusable figures, install `.[dev,analysis]` and run `python -m atmosiq.audit` with saved backfill snapshots. The [Lahore data audit](docs/lahore-data-audit.md) documents the input files, commands, and eligibility decisions.
+The [January 2025 coverage check](docs/lahore-historical-coverage.md) documents the first 30-day backfill. The [seasonal sample audit](docs/lahore-data-audit.md) covers selected windows, station comparisons, and eligibility decisions. Run `python -m atmosiq.audit` with saved snapshots and the `analysis` extra for figures, or pass `--no-plots` for JSON and Markdown only.
 
 For the complete December 2024–November 2026 period, the [full historical assessment](docs/lahore-full-history.md) documents request logging, cache-only replay, the dataset manifest, and the calendar-based audit command.
 
-The [forecasting data foundation](docs/forecasting-data.md) documents the hourly pilot, issue-time features, candidate targets, and reproducible eligibility reports.
+The [forecasting data foundation](docs/forecasting-data.md) documents the hourly pilot, issue-time features, candidate targets, and reproducible eligibility reports from `python -m atmosiq.feature_report`.
 
 The [baseline forecasting report](docs/baseline-forecasting.md) documents the historical proxy policy and reproduces validation for climatology and same-hour-yesterday persistence.
 

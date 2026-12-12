@@ -5,8 +5,8 @@ from datetime import datetime
 from math import fsum, isfinite, sqrt
 
 from atmosiq.features import CITY, circular_mean
-from atmosiq.ingestion.operational import HOUR, utc_hour
 from atmosiq.targets import HORIZONS, OUTPUTS
+from atmosiq.time import HOUR, utc_hour
 
 RAIN = "rain_probability"
 DIRECTION = "wind_direction_10m"

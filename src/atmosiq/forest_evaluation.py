@@ -6,10 +6,9 @@ import numpy as np
 
 from atmosiq.evaluation import RAIN, ForecastKey, aggregate_horizons, evaluate_group
 from atmosiq.forest_features import FeatureGrid
-from atmosiq.ingestion.hourly import utc_key
-from atmosiq.ingestion.operational import HOUR
 from atmosiq.random_forest import PRECIP, UV, Keys
 from atmosiq.targets import HORIZONS, OUTPUTS
+from atmosiq.time import HOUR, utc_key
 
 MODEL = "random_forest"
 BENCHMARKS = ("climatology", "persistence", "sarimax")

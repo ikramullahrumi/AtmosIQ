@@ -5,13 +5,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from statistics import mean
 
-from atmosiq.analysis import CALM_WIND_LIMIT, FIELDS
+from atmosiq.config import LAHORE_TIMEZONE
+from atmosiq.domain import CALM_WIND_LIMIT, FIELDS, RAIN_EVENT_MM
 from atmosiq.evaluation import DIRECTION, RAIN, ForecastKey
 from atmosiq.features import CITY, LOCAL_TIME, Record, Track, circular_mean, physical_value
-from atmosiq.ingestion.backfill import RAIN_EVENT_MM
-from atmosiq.ingestion.operational import HOUR, utc_hour
 from atmosiq.ingestion.providers.historical_sources import AQI, UV, WEATHER
 from atmosiq.targets import HORIZONS, OUTPUTS, SPLITS, Split, historical_labels
+from atmosiq.time import HOUR, utc_hour
 
 POLICY_VERSION = "lahore-proxy-v1"
 MIN_SAMPLES = 10
@@ -135,7 +135,7 @@ class Climatology:
     def snapshot(self) -> dict:
         return {
             "min_samples": self.min_samples,
-            "timezone": LOCAL_TIME.tzname(None),
+            "timezone": LAHORE_TIMEZONE,
             "outputs": {
                 output: [
                     {"month": month or None, "hour": hour if hour >= 0 else None, **row}

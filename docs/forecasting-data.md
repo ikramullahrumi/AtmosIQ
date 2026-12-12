@@ -41,7 +41,9 @@ The shared `feature_row` entry point uses a fixed cutoff for the entire row. Onl
 
 Temperature, humidity and wind speed may carry forward from an eligible value at most two hours old. Total precipitation, liquid rain, AQI, UV and wind direction keep missing values null. Missingness, imputation, age and availability accompany current values. Zero rain, UV and wind speed are valid. All values must be finite, temperatures must be at least −273.15 °C, humidity must be 0–100%, directions must be 0–360°, and precipitation, UV, AQI and wind speed must be nonnegative. Direction uses a circular mean, shortest angular change, and sine and cosine. Operational wind direction requires speed from the same eligible capture and valid hour, at or above 1 km/h. Future records cannot alter an earlier issue. Any future learned preprocessing must fit only the eligible training partition.
 
-The Actions workflow is prepared for a pilot and remains unreleased. Its guarded hourly schedule uses UTC minute 8, restores recent checkpoint artifacts and retains each issue or partial attempt for 35 days. It derives the intended slot from the workflow run creation time and checks gaps against recovered issues. On a cold start, a missed trigger before the first retained slot is unobservable. An Actions artifact is temporary pilot storage. A default-branch release and scheduler activation require separate approval. [GitHub Actions schedule behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+The collector indexes complete markers by actual UTC issue hour, preserving late scheduled slots. It opens source snapshots only for issue hours that could contribute to the current features. The bound comes from the longest lag or rolling window, the maximum carry allowance, and the provider's inclusive UTC date window for +24-hour forecasts. A legacy local directory without an index gets a marker-only rebuild. The restoration step also rebuilds the index after installing artifacts.
+
+The unreleased Actions pilot keeps its UTC minute 8 schedule gated. Recovery searches the same branch's recent completed runs with a bounded allowance for reruns. It skips expired, unavailable, partial and incompatible artifacts, then tries older candidates for the slot. A validated issue is installed without replacing existing evidence. Diagnostic attempts are still uploaded with the workflow attempt number and retained for 35 days. The limit applies to runs rather than guaranteed hourly slots. Expiration, repeated failures and gaps can leave less history available. The workflow concurrency group serializes its runs, and local commands still require a single writer. Hosted recovery and durable storage remain pending. [GitHub Actions schedule behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
 
 ### Live pilot
 
@@ -73,7 +75,7 @@ Use the preserved historical snapshot, acquisition manifest, and OpenAQ exports 
 
 ```powershell
 .\.venv\Scripts\python.exe -m atmosiq.cli collect
-.\.venv\Scripts\python.exe -m atmosiq.foundation `
+.\.venv\Scripts\python.exe -m atmosiq.feature_report `
     --history artifacts/lahore-full/dataset.json `
     --manifest artifacts/lahore-full/audit/manifest.json `
     --captures artifacts/lahore-live `
@@ -84,8 +86,10 @@ Use the preserved historical snapshot, acquisition manifest, and OpenAQ exports 
 git diff --check
 ```
 
-For a later approved hosted test, install `.[store]`, use securely supplied `HOPSWORKS_PROJECT` and `HOPSWORKS_API_KEY` values, and add `--hosted-smoke` to the foundation command. The smoke test writes the same bounded sample twice and checks that it reads back each key once. [Hopsworks Feature Group API](https://docs.hopsworks.ai/latest/python-api/hsfs/feature_group/)
+For a later approved hosted test, install `.[store]`, use securely supplied `HOPSWORKS_PROJECT` and `HOPSWORKS_API_KEY` values, and add `--hosted-smoke` to the feature-report command. The smoke test writes the same bounded sample twice and compares the expected keys and values on readback. The offline contract tests exercise that behavior with a filtered test store. Hosted filtering and schema compatibility still need verification. [Hopsworks Feature Group API](https://docs.hopsworks.ai/latest/python-api/hsfs/feature_group/)
 
 The work advances R01–R08, R10, R24, R33, R35–R38, R44 and R45. Hosted storage, scheduled runs, label qualification and forecasting readiness still require evidence.
 
 The [baseline forecasting report](baseline-forecasting.md) records a separately scoped research policy for the frozen proxy archive. The strict eligibility counts above still apply to the availability-qualified path.
+
+The earlier `python -m atmosiq.foundation` command remains an alias. The target export keeps `rain_probability` as the forecast output key. Its historical target is the binary liquid-rain occurrence label `rain_event`; the probability forecast is a value in [0, 1]. Historical coverage uses inclusive UTC dates, while model partitions end at an exclusive UTC instant.

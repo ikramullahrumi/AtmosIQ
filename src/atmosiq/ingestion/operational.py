@@ -3,13 +3,14 @@
 import json
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
-from atmosiq.analysis import timestamp
-from atmosiq.ingestion.hourly import UtcWindow, utc_key
+from atmosiq.domain import CITY
+from atmosiq.ingestion.capture_index import INDEX, SLOT_FORMAT, indexed_marker, issue_index
+from atmosiq.ingestion.hourly import UtcWindow
 from atmosiq.ingestion.providers.historical_sources import AQI, UV, WEATHER
 from atmosiq.ingestion.providers.open_meteo import (
     HourlySource,
@@ -18,8 +19,10 @@ from atmosiq.ingestion.providers.open_meteo import (
     request_url,
 )
 from atmosiq.ingestion.storage import write_snapshot
+from atmosiq.time import HOUR as HOUR
+from atmosiq.time import as_utc, timestamp, utc_key
+from atmosiq.time import utc_hour as utc_hour
 
-HOUR = timedelta(hours=1)
 LIVE_WEATHER = replace(
     WEATHER,
     name="gfs_live",
@@ -39,16 +42,6 @@ FORECAST_HOURS = 24
 
 class IncompleteCapture(ValueError):
     """Coverage or freshness prevents publication of an otherwise usable capture."""
-
-
-def _utc(value: datetime) -> datetime:
-    if value.utcoffset() is None:
-        raise ValueError("issue time must include its timezone")
-    return value.astimezone(UTC)
-
-
-def utc_hour(value: datetime) -> datetime:
-    return _utc(value).replace(minute=0, second=0, microsecond=0)
 
 
 def _window(anchor: datetime) -> UtcWindow:
@@ -80,7 +73,7 @@ def _capture(
     window = _window(anchor)
     url = request_url(source, window)
     payload = fetch_hourly(source, window, timeout, retries=2)
-    acquired = _utc(clock())
+    acquired = as_utc(clock())
     evidence = {
         "source": source.name,
         "request_url": url,
@@ -209,16 +202,16 @@ def collect_hour(
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
 ) -> dict:
     """Collect one same-hour attempt, then expose its validated features and sources."""
-    from atmosiq.features import CITY, capture_records, feature_row
+    from atmosiq.features import FEATURE_LOOKBACK, capture_records, feature_row
 
-    started = _utc(clock())
+    started = as_utc(clock())
     slot = utc_hour(scheduled if scheduled is not None else started)
     if scheduled is not None and scheduled != slot:
         raise ValueError("scheduled slot must be an exact UTC hour")
     if slot > utc_hour(started):
         raise ValueError("scheduled slot is in the future")
 
-    directory = root / slot.strftime("%Y%m%dT%HZ")
+    directory = root / slot.strftime(SLOT_FORMAT)
     path = directory / "issue.json"
     if path.is_file():
         saved = read_issue(path)
@@ -238,27 +231,39 @@ def collect_hour(
     write_snapshot(report, {**metadata, "status": "started"})
     try:
         sources = [_capture(source, attempt, started, timeout, clock) for source in LIVE_SOURCES]
-        issued = _utc(clock())
+        issued = as_utc(clock())
         if issued < max(timestamp(record["acquired_at_utc"]) for record in sources):
             raise ValueError("issue cutoff precedes source acquisition")
         if utc_hour(issued) != hour:
             raise IncompleteCapture("issue cutoff crossed the UTC forecast hour")
-        prior = set()
+        index = issue_index(root)
+        issue_key = utc_key(hour)
+        if indexed_marker(root, index, issue_key) is not None:
+            raise ValueError(f"an issue was already recorded for {issue_key}")
+        last = next(
+            (timestamp(key) for key in sorted(index, reverse=True)
+             if key < issue_key and indexed_marker(root, index, key) is not None),
+            None,
+        )
+        earliest_valid = hour - FEATURE_LOOKBACK * HOUR
+        earliest_anchor = datetime.combine(earliest_valid.date(), time.min, UTC)
+        earliest_anchor -= FORECAST_HOURS * HOUR
         records = []
-        for previous in sorted(root.glob("*/issue.json")):
+        for offset in range((hour - earliest_anchor) // HOUR):
+            key = utc_key(earliest_anchor + offset * HOUR)
+            previous = indexed_marker(root, index, key)
+            if previous is None:
+                continue
             saved = read_issue(previous)
             if saved is None:
                 continue
             old_issue, old_sources = saved
             old_cutoff = timestamp(old_issue["issued_at_utc"])
-            prior.add(utc_hour(old_cutoff))
             old_attempt = previous.parent / "attempts" / old_issue["attempt"]
             for source in old_sources:
                 source_path = old_attempt / f"{source['source']}.json"
                 records.extend(capture_records(source, old_cutoff, source_path))
-        if hour in prior:
-            raise ValueError(f"an issue was already recorded for {utc_key(hour)}")
-        start = max((earlier + HOUR for earlier in prior if earlier < hour), default=slot)
+        start = last + HOUR if last is not None else slot
         missed = [utc_key(start + step * HOUR) for step in range(max(0, (hour - start) // HOUR))]
         for record in sources:
             records.extend(capture_records(record, issued, attempt / f"{record['source']}.json"))
@@ -273,7 +278,7 @@ def collect_hour(
             raise ValueError("generated features do not match the verified issue")
         feature_path = attempt / "features.json"
         write_snapshot(feature_path, features)
-        prepared = _utc(clock())
+        prepared = as_utc(clock())
         if prepared < issued:
             raise ValueError("clock moved backwards during feature preparation")
         if utc_hour(prepared) != hour:
@@ -296,6 +301,7 @@ def collect_hour(
             "features_sha256": _file_digest(feature_path),
             "sources": entries,
         }
+        write_snapshot(root / INDEX, {**index, issue_key: directory.name})
         write_snapshot(path, issue)
     except Exception as error:
         status = "degraded" if isinstance(error, IncompleteCapture) else "failed"

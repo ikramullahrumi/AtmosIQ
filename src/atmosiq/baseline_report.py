@@ -9,7 +9,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from atmosiq.analysis import timestamp
 from atmosiq.baselines import (
     MIN_SAMPLES,
     PERSISTENCE_HOURS,
@@ -21,6 +20,7 @@ from atmosiq.baselines import (
     proxy_targets,
 )
 from atmosiq.benchmarks import archive_reference, publish, stage_at
+from atmosiq.domain import RAIN_EVENT_MM
 from atmosiq.evaluation import (
     AGGREGATION,
     DIRECTION,
@@ -29,10 +29,9 @@ from atmosiq.evaluation import (
     aggregate_horizons,
     evaluate_group,
 )
-from atmosiq.ingestion.backfill import RAIN_EVENT_MM
-from atmosiq.ingestion.hourly import utc_key
 from atmosiq.ingestion.storage import write_snapshot
 from atmosiq.targets import HORIZONS, OUTPUTS, SPLITS, load_archive
+from atmosiq.time import timestamp, utc_key
 
 VALIDATION = SPLITS[1]
 MODELS = ("climatology", "persistence")

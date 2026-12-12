@@ -6,12 +6,10 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
-from atmosiq.analysis import CALM_WIND_LIMIT, timestamp
+from atmosiq.domain import CALM_WIND_LIMIT, RAIN_EVENT_MM, RAIN_OCCURRENCE
 from atmosiq.features import CITY, physical_value
 from atmosiq.ingestion.archive import archive_cutoff
-from atmosiq.ingestion.backfill import RAIN_EVENT_MM
-from atmosiq.ingestion.hourly import utc_key
-from atmosiq.ingestion.operational import HOUR, utc_hour
+from atmosiq.time import HOUR, timestamp, utc_hour, utc_key
 
 OUTPUTS = {
     "us_aqi": "us_aqi",
@@ -112,7 +110,7 @@ def _status(
 
 
 def label_value(output: str, label: Label) -> float | None:
-    field = "rain_event" if output == "rain_probability" else OUTPUTS[output]
+    field = RAIN_OCCURRENCE if output == "rain_probability" else OUTPUTS[output]
     value = physical_value(field, label.value)
     return value % 360 if output == "wind_direction_10m" and value is not None else value
 
@@ -190,6 +188,8 @@ def split_manifest(labels: dict) -> dict:
         "partitions": result,
         "test_usage": "held_out",
         "rain_event_threshold_mm": RAIN_EVENT_MM,
+        "rain_occurrence_field": RAIN_OCCURRENCE,
+        "rain_probability_output": "rain_probability",
         "rain_probability_label": "binary occurrence from liquid rainfall",
         "precipitation_amount_label": "total precipitation, including rain, showers and snow",
     }

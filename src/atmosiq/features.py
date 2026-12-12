@@ -3,23 +3,24 @@
 from calendar import isleap
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime
 from math import atan2, cos, degrees, hypot, isfinite, radians, sin, tau
 from pathlib import Path
 from statistics import mean
 from typing import Literal
 
-from atmosiq.analysis import CALM_WIND_LIMIT, FIELDS, timestamp
-from atmosiq.config import LAHORE_TIMEZONE
-from atmosiq.ingestion.hourly import utc_key
-from atmosiq.ingestion.operational import HOUR, LIVE_AQI, LIVE_WEATHER, read_issue, utc_hour
+from atmosiq.domain import CALM_WIND_LIMIT, FIELDS
+from atmosiq.domain import CITY as CITY
+from atmosiq.ingestion.operational import LIVE_AQI, LIVE_WEATHER, read_issue
+from atmosiq.time import HOUR, timestamp, utc_hour, utc_key
+from atmosiq.time import LOCAL_TIME as LOCAL_TIME
 
-CITY = "lahore"
-LOCAL_TIME = timezone(timedelta(hours=5), LAHORE_TIMEZONE)
 METRICS = tuple(field for field in FIELDS if field != "rain_event")
 LAGS = (1, 3, 24)
 WINDOWS = (6, 24)
 CARRY_LIMIT_HOURS = {"temperature_2m": 2, "relative_humidity_2m": 2, "wind_speed_10m": 2}
+FEATURE_HISTORY = max(max(LAGS), max(WINDOWS) - 1, 1)
+FEATURE_LOOKBACK = FEATURE_HISTORY + max(CARRY_LIMIT_HOURS.values())
 RecordEvidence = Literal["acquisition", "publication", "assumption", "unresolved"]
 Track = Literal["verified", "assumed", "retrospective"]
 
@@ -199,8 +200,9 @@ def _feature_row(
     selected = {}
     conflicts = set()
     bearings = {}
+    earliest = hour - FEATURE_LOOKBACK * HOUR
     for record in records:
-        if record.field not in METRICS or not hour - 26 * HOUR <= record.valid_at <= hour:
+        if record.field not in METRICS or not earliest <= record.valid_at <= hour:
             continue
         if frozen_archive and record.valid_at != utc_hour(record.valid_at):
             raise ValueError("archive record valid time must be an exact hour")
@@ -267,7 +269,7 @@ def _feature_row(
     fields = _calendar(hour)
     for field in METRICS:
         circular = field == "wind_direction_10m"
-        points = [point(field, hour - index * HOUR) for index in range(max(LAGS) + 1)]
+        points = [point(field, hour - index * HOUR) for index in range(FEATURE_HISTORY + 1)]
         value, age, eligibility, source = points[0]
         fields.update(
             {

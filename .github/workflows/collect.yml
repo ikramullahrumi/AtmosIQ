@@ -17,7 +17,7 @@ jobs:
   collect:
     if: github.event_name == 'workflow_dispatch' || vars.ATMOSIQ_ENABLE_HOURLY == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -27,27 +27,10 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install .
-      - name: Recover recent pilot checkpoints
+      - name: Recover recent validated pilot issues
         run: |
-          mkdir -p artifacts/lahore-live
-          runs=$(gh run list --workflow collect.yml --branch "$GITHUB_REF_NAME" \
-            --status completed --limit 27 \
-            --json databaseId --jq '.[].databaseId')
-          for run in $runs; do
-            names=$(gh api "repos/$GH_REPO/actions/runs/$run/artifacts" --jq '.artifacts[].name')
-            for name in $names; do
-              if [[ "$name" =~ ^lahore-slot-[0-9]{8}T[0-9]{2}Z$ ]]; then
-                slot=${name#lahore-slot-}
-                target="artifacts/lahore-live/$slot"
-                if [ ! -d "$target" ]; then
-                  scratch=$(mktemp -d)
-                  if gh run download "$run" --name "$name" --dir "$scratch"; then
-                    mv "$scratch" "$target"
-                  fi
-                fi
-              fi
-            done
-          done
+          python -m atmosiq.ingestion.restore --root artifacts/lahore-live \
+            --repo "$GH_REPO" --branch "$GITHUB_REF_NAME" --run-id "$GITHUB_RUN_ID"
       - name: Collect Lahore provider responses
         id: collection
         run: |
@@ -60,7 +43,7 @@ jobs:
         if: always() && steps.collection.outputs.slot != ''
         uses: actions/upload-artifact@v4
         with:
-          name: lahore-slot-${{ steps.collection.outputs.slot }}
+          name: lahore-slot-${{ steps.collection.outputs.slot }}-attempt-${{ github.run_attempt }}
           path: artifacts/lahore-live/${{ steps.collection.outputs.slot }}/
           retention-days: 35
           if-no-files-found: ignore

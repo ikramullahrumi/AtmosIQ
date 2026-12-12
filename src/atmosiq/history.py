@@ -5,20 +5,20 @@ from calendar import monthrange
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from itertools import groupby
 from pathlib import Path
 
-from atmosiq.analysis import FIELDS, profile, timestamp
+from atmosiq.analysis import profile
+from atmosiq.domain import FIELDS
 from atmosiq.ingestion.archive import archive_cutoff, checksum, manifest_path
 from atmosiq.ingestion.backfill import chunk_windows
-from atmosiq.ingestion.hourly import UtcWindow, utc_key
+from atmosiq.ingestion.hourly import UtcWindow
 from atmosiq.ingestion.providers.historical_sources import AQI, HISTORICAL_SOURCES
 from atmosiq.ingestion.providers.open_meteo import normalize_hourly, request_url
+from atmosiq.time import HOUR, LOCAL_TIME, timestamp, utc_key
 
-HOUR = timedelta(hours=1)
-LAHORE_OFFSET = timedelta(hours=5)
 AQI_COMPONENTS = (
     "us_aqi_pm2_5",
     "us_aqi_pm10",
@@ -78,7 +78,7 @@ def _summarize_period(dataset: dict, hours: list[datetime], rows: dict) -> dict:
         },
         hours=hours,
     )
-    first, last = hours[0] + LAHORE_OFFSET, hours[-1] + LAHORE_OFFSET
+    first, last = hours[0].astimezone(LOCAL_TIME), hours[-1].astimezone(LOCAL_TIME)
     same_month = (first.year, first.month) == (last.year, last.month)
     complete = (
         same_month
@@ -111,7 +111,7 @@ def assess_period(dataset: dict) -> dict:
     season_hours = defaultdict(list)
     for hour in expected:
         # The acquisition window uses UTC. Calendar EDA uses Lahore's UTC+05:00 civil time.
-        month, season = _period_key((hour + LAHORE_OFFSET).date())
+        month, season = _period_key(hour.astimezone(LOCAL_TIME).date())
         month_hours[month].append(hour)
         season_hours[season].append(hour)
 

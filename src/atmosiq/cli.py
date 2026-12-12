@@ -10,7 +10,6 @@ from datetime import date
 from math import isfinite
 from pathlib import Path
 
-from atmosiq.analysis import timestamp
 from atmosiq.config import DEFAULT_OUTPUT, DEFAULT_TIMEOUT_SECONDS
 from atmosiq.ingestion.archive import manifest_path, publish_archive
 from atmosiq.ingestion.backfill import collect_history
@@ -18,6 +17,7 @@ from atmosiq.ingestion.hourly import UtcWindow
 from atmosiq.ingestion.operational import collect_hour
 from atmosiq.ingestion.providers.open_meteo import fetch_archive, normalize_archive
 from atmosiq.ingestion.storage import write_snapshot
+from atmosiq.time import timestamp
 
 
 @contextmanager

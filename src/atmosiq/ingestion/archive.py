@@ -6,8 +6,8 @@ from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from atmosiq.analysis import timestamp
 from atmosiq.ingestion.storage import write_snapshot
+from atmosiq.time import timestamp
 
 PROVENANCE_VERSION = 1
 

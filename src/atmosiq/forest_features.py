@@ -8,11 +8,11 @@ from math import asin, cos, degrees, radians, sin, tau
 
 import numpy as np
 
-from atmosiq.analysis import FIELDS, timestamp
 from atmosiq.config import LAHORE_LATITUDE, LAHORE_LONGITUDE
+from atmosiq.domain import FIELDS
 from atmosiq.evaluation import DIRECTION
 from atmosiq.features import (
-    CARRY_LIMIT_HOURS,
+    FEATURE_LOOKBACK,
     LAGS,
     LOCAL_TIME,
     METRICS,
@@ -20,8 +20,8 @@ from atmosiq.features import (
     Record,
     archive_feature_row,
 )
-from atmosiq.ingestion.operational import HOUR
 from atmosiq.targets import OUTPUTS
+from atmosiq.time import HOUR, timestamp
 
 SCHEMA_VERSION = 1
 DEEP_NIGHT = -6.0
@@ -192,7 +192,7 @@ def build_grid(snapshot: dict, targets: dict, start: datetime, end: datetime) ->
     calendar = np.empty((hours, len(TARGET_COLUMNS)), dtype=np.float32)
     y = {output: np.full(hours, np.nan) for output in OUTPUTS}
     months = np.empty(hours, dtype=np.int8)
-    recent = deque(maxlen=max(LAGS) + max(CARRY_LIMIT_HOURS.values()) + 1)
+    recent = deque(maxlen=FEATURE_LOOKBACK + 1)
     previous = solar_elevation(start - HOUR)
     for index in range(hours):
         hour = start + index * HOUR

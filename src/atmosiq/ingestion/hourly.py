@@ -4,6 +4,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 
+from atmosiq.time import utc_key as utc_key
+
 
 @dataclass(frozen=True)
 class UtcWindow:
@@ -19,7 +21,3 @@ class UtcWindow:
         day_count = (self.end_date - self.start_date).days + 1
         for hour in range(day_count * 24):
             yield start + timedelta(hours=hour)
-
-
-def utc_key(timestamp: datetime) -> str:
-    return timestamp.isoformat(timespec="seconds").replace("+00:00", "Z")

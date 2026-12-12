@@ -10,11 +10,11 @@ import numpy as np
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 from statsmodels.tsa.stattools import acf, adfuller, kpss, pacf
 
-from atmosiq.analysis import CALM_WIND_LIMIT
+from atmosiq.domain import CALM_WIND_LIMIT
 from atmosiq.evaluation import DIRECTION, RAIN
 from atmosiq.features import LOCAL_TIME
-from atmosiq.ingestion.operational import HOUR
 from atmosiq.targets import HORIZONS, OUTPUTS, Split
+from atmosiq.time import HOUR
 
 WIND_SIN = "wind_sin"
 WIND_COS = "wind_cos"
