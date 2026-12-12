@@ -3,11 +3,14 @@
 import argparse
 import csv
 import gzip
+import json
 import sys
 from dataclasses import replace
 from hashlib import file_digest
 from importlib.metadata import version
+from math import isfinite
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from time import perf_counter
 
 import joblib
@@ -17,6 +20,7 @@ from atmosiq.baselines import POLICY_VERSION, proxy_targets
 from atmosiq.benchmarks import archive_reference, publish, resolve, stage_at
 from atmosiq.domain import RAIN_EVENT_MM
 from atmosiq.evaluation import DIRECTION, RAIN, angular_error, selection_loss
+from atmosiq.forest_diagnostics import selection_coverage, undefined_direction
 from atmosiq.forest_evaluation import score_validation
 from atmosiq.forest_features import build_grid
 from atmosiq.ingestion.storage import write_snapshot
@@ -121,15 +125,20 @@ def _calibrate(model: Forest, grid, calibration: Keys, screen: Keys) -> dict:
     model.calibrate(_features(grid, eligible), y)
     x = _features(grid, screen)
     target = grid.targets[RAIN][screen.valid]
-    raw = _loss(RAIN, target, model.predict(x, raw=True))["mse"]
+    raw = _loss(RAIN, target, model.predict(x, raw=True))
     model.calibrated = True
-    calibrated = _loss(RAIN, target, model.predict(x))["mse"]
-    model.calibrated = calibrated is not None and raw is not None and calibrated < raw
+    calibrated = _loss(RAIN, target, model.predict(x))
+    raw_brier, calibrated_brier = raw["mse"], calibrated["mse"]
+    model.calibrated = (
+        calibrated_brier is not None and raw_brier is not None and calibrated_brier < raw_brier
+    )
     return {
         "training_calibration_keys": len(y),
         "training_calibration_event_rate": float(y.mean()),
-        "screen_raw_brier": raw,
-        "screen_calibrated_brier": calibrated,
+        "screen_raw_brier": raw_brier,
+        "screen_calibrated_brier": calibrated_brier,
+        "screen_raw_scored": raw["scored"],
+        "screen_calibrated_scored": calibrated["scored"],
         "selected": "sigmoid" if model.calibrated else "raw",
     }
 
@@ -141,7 +150,7 @@ def candidate_plan() -> dict:
     }
 
 
-def fit_models(grid, log: FitLog, memory: PeakMemory, requested_rows: int):
+def fit_models(grid, log: FitLog, memory: PeakMemory, requested_rows: int, emit=None):
     def peak():
         memory.update()
         return memory.peak
@@ -155,7 +164,21 @@ def fit_models(grid, log: FitLog, memory: PeakMemory, requested_rows: int):
     rain_fit, rain_calibration = rain_partitions(fit_end, grid.index(PROTOCOL.calibration.end))
     night = night_policy(grid, fit_end)
     plan = candidate_plan()
+    if emit is not None:
+        emit(
+            {
+                "event": "plan_started",
+                "candidates": plan,
+                "splits": PROTOCOL.config()["splits"],
+                "requested_rows": requested_rows,
+                "seed": SEED,
+                "fit_limit": FIT_LIMIT,
+                "budget_seconds": BUDGET_SECONDS,
+                "memory_limit_bytes": MEMORY_LIMIT,
+            }
+        )
     models, sampling, all_attempts = {}, {}, {}
+    order = 0
     for output, names in plan.items():
         budget.check()
         source = rain_fit if output == RAIN else full_train
@@ -164,25 +187,43 @@ def fit_models(grid, log: FitLog, memory: PeakMemory, requested_rows: int):
         attempts, options = {}, {}
         for name in names:
             budget.check()
+            order += 1
             config = CONFIGS[int(name == "expanded")]
-            model = fit_forest(
-                grid, sample, output, config, log, f"{output} {name}", hurdle=name == "hurdle"
+            model, attempt = _fit_candidate(
+                grid,
+                sample,
+                output,
+                config,
+                name,
+                selection,
+                rain_calibration,
+                night["enabled"],
+                log,
+                emit,
+                order=order,
             )
-            calibration = (
-                _calibrate(model, grid, rain_calibration, selection) if output == RAIN else None
-            )
-            predictions, _ = _point_predictions(grid, selection, model, night["enabled"])
-            targets = grid.targets[output][selection.valid]
-            score = _loss(output, targets, predictions)
-            attempts[name] = {"config": config, "screen": score, "calibration": calibration}
-            if score["mse"] is not None and score["eligible"] == score["scored"]:
-                attempts[name]["loss"] = selection_loss(output, targets, predictions)
+            attempts[name] = attempt
+            if "loss" in attempt:
                 options[name] = model
             budget.check()
-        winner = select_candidate(names, {name: row.get("loss") for name, row in attempts.items()})
+        try:
+            winner = select_candidate(
+                names, {name: row.get("loss") for name, row in attempts.items()}
+            )
+        except ValueError as error:
+            raise IncompleteExperiment(f"{output}: {error}") from error
         models[output] = options[winner]
         attempts[winner]["selected"] = True
         all_attempts[output] = attempts
+        if emit is not None:
+            emit(
+                {
+                    "event": "candidate_selected",
+                    "output": output,
+                    "candidate": winner,
+                    "selection_loss": attempts[winner]["loss"],
+                }
+            )
 
     return models, {
         "status": "complete",
@@ -195,6 +236,99 @@ def fit_models(grid, log: FitLog, memory: PeakMemory, requested_rows: int):
         "selection": all_attempts,
         "uv_night_policy": night,
     }
+
+
+def _ranking_loss(output, targets, predictions, eligible):
+    return selection_loss(output, targets[eligible], predictions[eligible])
+
+
+def _fit_candidate(
+    grid, sample, output, config, name, selection, rain_calibration, night, log, emit, *, order
+):
+    start = len(log.entries)
+    context = {
+        "output": output,
+        "candidate": name,
+        "config": config,
+        "order": order,
+        "hurdle": name == "hurdle",
+    }
+    phase = "fit"
+    details = {}
+    targets = grid.targets[output][selection.valid]
+    eligible = np.isfinite(targets)
+    if emit is not None:
+        emit({"event": "candidate_started", **context})
+    try:
+        model = fit_forest(
+            grid, sample, output, config, log, f"{output} {name}", hurdle=context["hurdle"]
+        )
+        phase = "calibration"
+        calibration = (
+            _calibrate(model, grid, rain_calibration, selection) if output == RAIN else None
+        )
+        if calibration is not None:
+            details["calibration"] = calibration
+        phase = "selection_prediction"
+        raw = model.predict(_features(grid, selection))
+        details["prediction_shape"] = list(raw.shape)
+        expected_shape = (len(selection), 2) if output == DIRECTION else (len(selection),)
+        if raw.shape != expected_shape:
+            raise ValueError(f"selection prediction shape {raw.shape}, expected {expected_shape}")
+        # The selection gate has no predicted-speed input. Comparison applies its own calm mask.
+        mask = grid.night(selection.valid) if night and output == UV else None
+        predictions, _ = constrain(output, raw, night=mask)
+        phase = "selection_coverage"
+        coverage = selection_coverage(
+            grid.start,
+            selection,
+            eligible,
+            selection,
+            predictions,
+            undefined=undefined_direction(raw) if output == DIRECTION else None,
+        )
+        details["coverage"] = coverage
+        score = _loss(output, targets, predictions)
+        attempt = {"config": config, "screen": score, "calibration": calibration}
+        if coverage["rejection_reason"] is None:
+            loss = _ranking_loss(output, targets, predictions, eligible)
+            if isfinite(loss):
+                attempt["loss"] = loss
+            else:
+                coverage["rejection_reason"] = "nonfinite_selection_loss"
+        details["selection_loss"] = attempt.get("loss")
+        details["status"] = "eligible" if "loss" in attempt else "rejected"
+        return model, attempt
+    except (Exception, KeyboardInterrupt) as error:
+        if emit is not None and "coverage" not in details:
+            details["coverage"] = selection_coverage(
+                grid.start,
+                selection,
+                eligible,
+                selection.subset(slice(0, 0)),
+                np.empty(0),
+            )
+            details["coverage"]["rejection_reason"] = f"{phase}_failed"
+        details.update(
+            status="failed", phase=phase, error=str(error), error_type=type(error).__name__
+        )
+        raise
+    finally:
+        if emit is not None:
+            entries = log.entries[start:]
+            completed = sum(entry["status"] == "completed" for entry in entries)
+            emit(
+                {
+                    "event": "candidate_finished",
+                    **context,
+                    **details,
+                    "fit_status": (
+                        "completed" if phase != "fit" else "failed" if entries else "not_started"
+                    ),
+                    "attempted_fits": len(entries),
+                    "completed_fits": completed,
+                }
+            )
 
 
 def predict_validation(grid, keys: Keys, models: dict, night: bool):
@@ -221,7 +355,7 @@ def _digest(path: Path) -> str:
         return file_digest(handle, "sha256").hexdigest()
 
 
-def run(args, memory: PeakMemory) -> None:
+def run(args, memory: PeakMemory, emit=None) -> None:
     start = perf_counter()
     output = args.output_dir.resolve()
     if output in {
@@ -241,9 +375,9 @@ def run(args, memory: PeakMemory) -> None:
     targets, eligibility = proxy_targets(archive, acquired, acquired)
     grid = build_grid(archive, targets, PROTOCOL.fit.start, PROTOCOL.comparison.end)
     feature_seconds = perf_counter() - start
-    log = FitLog()
+    log = FitLog(emit)
     try:
-        models, training = fit_models(grid, log, memory, args.rows)
+        models, training = fit_models(grid, log, memory, args.rows, emit)
     except IncompleteExperiment:
         raise
     except ValueError as error:
@@ -348,14 +482,45 @@ def main(argv=None) -> int:
         "--output-dir", type=Path, default=Path("artifacts/scientific-v2/random-forest")
     )
     parser.add_argument(
+        "--diagnostics-dir",
+        type=Path,
+        help="parent for separate per-run selection diagnostics",
+    )
+    parser.add_argument(
         "--rows", type=int, default=PRIMARY_ROWS, help="pooled upper limit per output"
     )
     args = parser.parse_args(argv)
     if not 6_000 <= args.rows <= MAX_ROWS:
         parser.error(f"--rows must be between 6000 and {MAX_ROWS}")
+    directory = args.diagnostics_dir or args.output_dir.parent / "diagnostics" / "random-forest"
+    protected = (args.output_dir, args.benchmarks, args.history.parent, args.manifest.parent)
+    if any(directory.resolve().is_relative_to(path.resolve()) for path in protected):
+        parser.error("selection diagnostics directory must be separate from inputs and benchmarks")
     try:
-        with PeakMemory() as memory:
-            run(args, memory)
+        directory.mkdir(parents=True, exist_ok=True)
+        with (
+            NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=directory,
+                prefix="selection-",
+                suffix=".jsonl",
+                delete=False,
+            ) as diagnostic,
+            PeakMemory() as memory,
+        ):
+            print(f"Random Forest selection diagnostics {diagnostic.name}", flush=True)
+
+            def emit(event):
+                diagnostic.write(json.dumps(event) + "\n")
+                diagnostic.flush()
+
+            try:
+                run(args, memory, emit)
+            except (Exception, KeyboardInterrupt) as error:
+                emit({"event": "run_finished", "status": "incomplete", "error": str(error)})
+                raise
+            emit({"event": "run_finished", "status": "complete"})
     except KeyboardInterrupt:
         print("Incomplete experiment: Random Forest run interrupted", file=sys.stderr)
         return 130
