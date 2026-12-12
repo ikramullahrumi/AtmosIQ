@@ -2,7 +2,7 @@
 
 ## Project scope
 
-AtmosIQ is the Lahore implementation of AgentWeather for the 10Pearls SHINE Cohort 10 internship. The system forecasts six weather and air-quality categories, issues hazard alerts, publishes a daily weather report, and monitors forecast performance.
+AtmosIQ is the Lahore implementation of AgentWeather for the 10Pearls SHINE Cohort 10 internship. The assignment calls for forecasts in six weather and air-quality categories, hazard alerts, a daily weather report, and forecast monitoring. See the [implementation status](project-progress.md) for current capabilities.
 
 | Status | ID | Requirement | Acceptance criteria |
 |---|---|---|---|
@@ -19,7 +19,7 @@ AtmosIQ is the Lahore implementation of AgentWeather for the 10Pearls SHINE Coho
 
 ## Data requirements
 
-The brief names OpenWeather and AQICN. The mentor clarifications permit free substitutes and exclude the paid OpenWeather One Call API 3.0 (sources 4–5). Provider selection depends on Lahore coverage and permitted use; station availability and historical depth are not yet verified.
+The brief names OpenWeather and AQICN. The mentor clarifications permit free substitutes and exclude the paid OpenWeather One Call API 3.0 (sources 4–5). Provider selection depends on Lahore coverage and permitted use. The historical backfill uses Open-Meteo products. Station validation remains limited.
 
 | Status | ID | Requirement | Acceptance criteria |
 |---|---|---|---|
@@ -37,9 +37,9 @@ The brief names OpenWeather and AQICN. The mentor clarifications permit free sub
 
 ## Forecasting requirements
 
-The forecast covers AQI, temperature (°C), precipitation amount (mm) and rain probability, relative humidity (%), UV index, and wind speed and direction. For every hourly issue, generate one prediction for each output at each horizon from +1 through +24 hours. Each prediction records its issue time and valid time. The forecasting strategy may vary by model family.
+The forecast covers AQI, temperature (°C), precipitation amount (mm) and rain probability, relative humidity (%), UV index, and wind speed and direction. For every hourly issue, generate one prediction for each output at each horizon from +1 through +24 hours. Each prediction records its issue time and valid time. The forecasting strategy may vary by model family. Both briefs explicitly prescribe the +24-hour target and reserve the newest 24 rows for forecasting when training that target. The briefs call for 24-hour forecasts on the dashboard and allow separate or joint metric models. AtmosIQ extends the target grid to +1 through +23 and specifies evaluation at every horizon and in aggregate. The reviewed sources do not prescribe a particular multi-horizon training strategy or aggregation rule.
 
-The brief requires three model families. AtmosIQ adopts the mentor recommendation to compare all three for each category (source 3). Joint or multi-output models are acceptable; the comparison is by output, not by model file count.
+The briefs require at least three model families and scores per metric for RMSE, MAE, and R². AtmosIQ adopts the mentor recommendation to compare all three for each category (source 3), with separate reporting for each output. The 18 category–family comparisons are the adopted project scope.
 
 | Status | ID | Requirement | Acceptance criteria |
 |---|---|---|---|
@@ -114,4 +114,15 @@ These practices supplement the assignment. The feature windows in R45 and the in
 6. *AgentWeather — Engineering & Learning Handbook* (`AgentWeather_Complete_Engineering_and_Learning_Handbook.docx`), ch. 1. Secondary engineering reference and original requirement ID mapping.
 7. *Core Concepts Behind an Agentic Forecasting System* (slides, PDF, and PowerPoint speaker notes), slides 4–14. Feature alignment, time-based evaluation, explainability, and reliability.
 
-Outstanding source verification. Check the assignment briefs and mentor materials (sources 1–5) for the required hourly forecast range and dashboard coverage, whether +24-hour labels were prescribed or illustrative, whether any forecasting strategy was prescribed, and whether per-horizon or aggregate evaluation was specified. The target alignment, evaluation layout, and leakage controls above are AtmosIQ engineering decisions pending source verification.
+## Source traceability
+
+The two assignment briefs, the three mentor notes, and the concept slides and speaker notes were reviewed locally. The secondary handbook (source 6) was unavailable for this review. Original materials are kept outside the repository.
+
+| Source | Verified scope and AtmosIQ interpretation |
+| --- | --- |
+| Briefs 1–2 | Six categories and 24-hour forecasts, hourly ingestion and historical backfill, an explicit +24 target, three model families, chronological validation, persistence comparison, per-metric scores, the agent graph, logging and automation, and the public dashboard and report. The PDF also specifies repository-only submission and a deadline without a timezone. R02–R32 track these obligations alongside the project acceptance criteria, with the additional engineering measures identified below. |
+| Mentor notes 3–5 | Comparing the three families per metric is a recommendation. Free source substitutions are permitted. The guidance excludes paid One Call 3.0 and calls for free historical and hourly UV coverage. Roughly six months is the suggested minimum and one to two years the recommended target. R01 and R43 record that guidance and the two-year project choice. |
+| Slides and notes 7 | Engineering guidance covers point-in-time features, chronological evaluation, fallback behavior, and explainability. |
+| AtmosIQ design | R08 adds horizons +1 through +23 and sets target-availability checks. R12 adds horizon-specific and aggregate reporting. R17 and R26 specify a complete hourly dashboard issue. R21 adds reliability controls. R33–R40 and R44–R45 record engineering practices and evidence, including the held-out test, provenance, rain-event scoring, and feature windows. |
+
+Open source questions include the submission timezone, any later instructions on the hourly dashboard layout, and the handbook's original requirement mapping. The reviewed material established no additional disclosure policy.

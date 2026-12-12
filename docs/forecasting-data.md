@@ -1,6 +1,6 @@
 # Lahore forecasting data foundation
 
-This milestone connects hourly provider capture to point-in-time features and defines the historical target grid. The [approved requirements](requirements.md) and [historical quality assessment](lahore-full-history.md) describe the forecasting scope and the source dataset. Implementation is tracked in [issue #8](https://github.com/ikramullahrumi/AtmosIQ/issues/8).
+This milestone connects hourly provider capture to point-in-time features and defines the historical target grid. The [requirements](requirements.md) and [historical quality assessment](lahore-full-history.md) describe the forecasting scope and the source dataset. Implementation is tracked in [issue #8](https://github.com/ikramullahrumi/AtmosIQ/issues/8).
 
 ## Availability and provider consistency
 
@@ -65,28 +65,25 @@ The target key is location, issue hour, output and integer horizon. Every issue 
 | Validation | Jun 1–Aug 31, 2026 | 2,208 | 2,207 / 2,184 | 2,186 / 2,163 | 0 |
 | Final test | Sep 1–Nov 30, 2026 | 2,184 | 2,183 / 2,160 | 2,161 / 2,138 | 0 |
 
-The approved dates produce 17,520 issue hours. For horizon `h`, the starting candidate count is the partition size minus `h`. For wind direction, calm winds remove 93 more candidates in training, 21 in validation and 22 in the final test at each horizon. `splits.json` lists the counts independently for every output and horizon. The final test partition remains isolated from future model selection, hyperparameter tuning and preprocessing calibration.
+The historical span contains 17,520 hourly timestamps. For horizon `h`, the starting candidate count is the partition size minus `h`. For wind direction, calm winds remove 93 more candidates in training, 21 in validation and 22 in the final test at each horizon. `splits.json` lists the counts independently for every output and horizon. The final test partition remains isolated from future model selection, hyperparameter tuning and preprocessing calibration.
 
 ## Feature Store and reproduction
 
 `lahore_operational_raw` v1 uses location, source, field, valid time and acquisition time as its key. `lahore_hourly_features` v1 uses location, issue hour, actual issue cutoff and track. UTC timestamps and evidence enable as-of filtering when a hosted reader is added. Millisecond conversion rounds recorded evidence up so it cannot arrive early. Local schema checks and an offline SDK double verify duplicate-free upserts and bounded readback. Hosted compatibility and free-tier access remain unverified because the Hopsworks project and API key are unavailable in this environment. The optional `store` extra supports a bounded write and readback on an existing project. Routine CI remains credential-free.
 
-Use the preserved historical snapshot, acquisition manifest, and OpenAQ exports from the historical milestone. Aligned data, raw responses and reports stay under ignored `artifacts/` paths.
+Use the frozen archive and its matching manifest. The local `python -m atmosiq.cli collect` command requires provider access and writes validated issues and features under `artifacts/lahore-live`. The report command reads the retained files offline and writes JSON reports for splits, eligibility, feature schemas, and samples. Add `--include-legacy-captures` for saved pilot issues and `--stations artifacts/lahore-station` for the optional station checks.
+
+Run from the repository root in the activated Python environment. Use a backslash for line continuation in POSIX shells.
 
 ```powershell
-.\.venv\Scripts\python.exe -m atmosiq.cli collect
-.\.venv\Scripts\python.exe -m atmosiq.feature_report `
+python -m atmosiq.feature_report `
     --history artifacts/lahore-full/dataset.json `
     --manifest artifacts/lahore-full/audit/manifest.json `
     --captures artifacts/lahore-live `
-    --stations artifacts/lahore-station `
-    --output-dir artifacts/forecasting-data
-.\.venv\Scripts\python.exe -m ruff check .
-.\.venv\Scripts\python.exe -m pytest --basetemp artifacts/pytest-forecasting-gate-b
-git diff --check
+    --output-dir artifacts/reproduction/forecasting-data
 ```
 
-For a later approved hosted test, install `.[store]`, use securely supplied `HOPSWORKS_PROJECT` and `HOPSWORKS_API_KEY` values, and add `--hosted-smoke` to the feature-report command. The smoke test writes the same bounded sample twice and compares the expected keys and values on readback. The offline contract tests exercise that behavior with a filtered test store. Hosted filtering and schema compatibility still need verification. [Hopsworks Feature Group API](https://docs.hopsworks.ai/latest/python-api/hsfs/feature_group/)
+For a hosted smoke test, install `.[store]`, use securely supplied `HOPSWORKS_PROJECT` and `HOPSWORKS_API_KEY` values, and add `--hosted-smoke` to the feature-report command. The smoke test writes the same bounded sample twice and compares the expected keys and values on readback. The offline contract tests exercise that behavior with a filtered test store. Hosted filtering and schema compatibility still need verification. [Hopsworks Feature Group API](https://docs.hopsworks.ai/latest/python-api/hsfs/feature_group/)
 
 The work advances R01–R08, R10, R24, R33, R35–R38, R44 and R45. Hosted storage, scheduled runs, label qualification and forecasting readiness still require evidence.
 

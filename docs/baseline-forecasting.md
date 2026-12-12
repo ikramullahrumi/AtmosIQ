@@ -4,7 +4,7 @@ The `lahore-proxy-v1` policy admits the checksum-matched historical products as 
 
 ## Eligibility and experiment tracks
 
-| Prediction output | Approved source | Target and independent validation limit |
+| Prediction output | Frozen archive source | Target and independent validation limit |
 |---|---|---|
 | US AQI | CAMS Global via Open-Meteo | Modeled US AQI index. Single-site PM2.5 agreement cannot validate the composite index. |
 | Air temperature | ERA5 via Open-Meteo | Grid reanalysis in °C. The available one-site comparison shows bias. |
@@ -19,7 +19,7 @@ The `lahore-proxy-v1` policy admits the checksum-matched historical products as 
 
 | Track | Predictor and target rules | Reported here |
 |---|---|---|
-| Retrospective research | Deterministic calendar inputs and archived predictors for valid times at or before the issue hour. Approved archive targets carry the frozen-archive timing. | Validation results for both baselines. |
+| Retrospective research | Deterministic calendar inputs and archived predictors for valid times at or before the issue hour. Eligible archive targets carry the frozen-archive timing. | Validation results for both baselines. |
 | Evidence-supported assumptions | Each non-calendar predictor needs an evidence reference and an availability rule satisfied by the actual issue cutoff. Keep approximate rules visible and test their sensitivity. | Unscored. No supported historical timing assumptions are established. |
 | Verified operational | Each environmental predictor needs verified publication or acquisition evidence by the actual issue cutoff. Assess subsequent references by their fitting or scoring cutoff and retain their source type. | Unscored. The limited prospective pilot lies outside these splits. |
 
@@ -64,15 +64,17 @@ Validation contained 421,536 in-bound keys across all outputs and horizons. Clim
 | Wind speed | RMSE | 3.918 | 4.766 |
 | Wind direction | Wrapped RMSE | 75.811 | 73.075 |
 
-## Reproduce
+## Fit and evaluate a new generation
 
-Reuse the [preserved historical snapshot and acquisition manifest](lahore-full-history.md). The optional `--plot` flag uses the `analysis` extra. The pipeline works offline.
+Reuse the [preserved historical snapshot and acquisition manifest](lahore-full-history.md). The optional `--plot` flag uses the `analysis` extra. The pipeline works offline with the frozen archive and its original manifest. This command fits climatology, runs persistence, and publishes a new validation generation. To inspect or verify saved predictions, follow the [artifact guide](benchmark-artifacts.md).
+
+In the activated Python environment, run from the repository root. The example below uses PowerShell.
 
 ```powershell
-.\.venv\Scripts\python.exe -m atmosiq.baseline_report `
+python -m atmosiq.baseline_report `
     --history artifacts/lahore-full/dataset.json `
     --manifest artifacts/lahore-full/audit/manifest.json `
-    --output-dir artifacts/baselines --plot
+    --output-dir artifacts/reproduction/baselines --plot
 ```
 
-The published [benchmark generation](benchmark-artifacts.md) contains `climatology.json`, validation-only `validation-predictions.csv.gz`, `validation.json` and the optional `validation.png`. Both JSON artifacts record the checksum, policy version, split boundaries, experiment cutoff and model and evaluation configuration. The plot compares both baselines on paired validation keys across all horizons, with one panel per output. The work advances R08, R10–R12, R37, R39 and R44. Hosted storage and scheduling remain separately gated.
+The published [benchmark generation](benchmark-artifacts.md) contains `climatology.json`, validation-only `validation-predictions.csv.gz`, `validation.json` and the optional `validation.png`. Both JSON artifacts record the checksum, policy version, split boundaries, experiment cutoff and model and evaluation configuration. The plot compares both baselines on paired validation keys across all horizons, with one panel per output. The work advances R08, R10–R12, R37, R39 and R44. Hosted storage and scheduling are pending.
