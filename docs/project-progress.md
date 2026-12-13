@@ -18,7 +18,7 @@ The scientific v2 comparison has verified baseline, SARIMAX, Random Forest, and 
 
 ## Remaining deliverables
 
-- Review the [preregistered final retrospective evaluation](final-retrospective.md). The final-test remains sealed pending explicit approval to execute.
+- The one-time [final retrospective evaluation](final-retrospective.md) is complete. The frozen routing remains a candidate portfolio. The [operational interface and storage milestone](operational-infrastructure.md) has local fixtures and awaits hosted access.
 - Verify hosted Feature Store and Model Registry behavior. Connect inference, training, and model promotion to evidence from scheduled and drift-triggered workflows.
 - Implement the LangGraph forecast, alert, report, and drift nodes with persistent state and logs.
 - Deploy the public dashboard and demonstrate the full hosted workflow. The [requirements](requirements.md) record the assignment deliverables, source distinctions, and submission deadline.
