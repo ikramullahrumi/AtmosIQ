@@ -54,8 +54,13 @@ class History:
         return self.target_feature("target_deep_night", valid).astype(bool)
 
 
-def build_history(snapshot: dict, targets: dict, protocol: EvaluationProtocol) -> History:
-    start, end = protocol.fit.start, protocol.comparison.end
+def build_history(
+    snapshot: dict, targets: dict, protocol: EvaluationProtocol, *, end: datetime | None = None
+) -> History:
+    start = protocol.fit.start
+    end = protocol.comparison.end if end is None else end
+    if not start < end <= protocol.test.end:
+        raise ValueError("LSTM history end is outside the protocol")
     hours = (end - start) // HOUR
     values = np.full((hours, len(OBSERVATION_COLUMNS)), np.nan)
     present = np.zeros(hours, dtype=bool)

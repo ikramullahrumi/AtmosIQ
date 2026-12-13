@@ -14,11 +14,11 @@ The runnable implementation and Python CI are on [develop](https://github.com/ik
 
 ## Scientific evaluation
 
-The scientific v2 comparison has verified baseline, SARIMAX, Random Forest, and LSTM generations. The Random Forest retry completed after the candidate-mask correction in [PR #29](https://github.com/ikramullahrumi/AtmosIQ/pull/29). The [LSTM milestone](lstm-forecasting.md) completed its full-archive benchmark. The [model selection and explanation work](model-selection.md) reproduces the five-model comparison and records provisional recommendations. Full explanation execution remains pending. [Evaluation protocol](evaluation-protocol.md) | [LSTM issue #30](https://github.com/ikramullahrumi/AtmosIQ/issues/30)
+The scientific v2 comparison has verified baseline, SARIMAX, Random Forest, and LSTM generations. The Random Forest retry completed after the candidate-mask correction in [PR #29](https://github.com/ikramullahrumi/AtmosIQ/pull/29). The [LSTM milestone](lstm-forecasting.md) completed its full-archive benchmark. The [model selection and explanation work](model-selection.md) reproduces the five-model comparison and records provisional recommendations. Verified-model TreeSHAP passed on all 36 samples. The LSTM attribution checks withheld all 36 attempted explanations. [Evaluation protocol](evaluation-protocol.md) | [LSTM issue #30](https://github.com/ikramullahrumi/AtmosIQ/issues/30)
 
 ## Remaining deliverables
 
-- Review the provisional model recommendations and the bounded explanation plan. Preserve final-test isolation until the protocol calls for evaluation.
+- Review the [preregistered final retrospective evaluation](final-retrospective.md). The final-test remains sealed pending explicit approval to execute.
 - Verify hosted Feature Store and Model Registry behavior. Connect inference, training, and model promotion to evidence from scheduled and drift-triggered workflows.
 - Implement the LangGraph forecast, alert, report, and drift nodes with persistent state and logs.
 - Deploy the public dashboard and demonstrate the full hosted workflow. The [requirements](requirements.md) record the assignment deliverables, source distinctions, and submission deadline.
