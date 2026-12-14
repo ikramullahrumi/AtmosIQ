@@ -5,6 +5,7 @@ import re
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
@@ -16,11 +17,12 @@ from atmosiq.forecast import (
     Issue,
     time_key,
 )
-from atmosiq.time import timestamp
+from atmosiq.time import HOUR, timestamp
 
 ISSUE_STATES = {"pending", "incomplete", "failed", "completed"}
 RUN_STATES = {"pending", "running", "incomplete", "failed", "completed"}
 REF = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
+ACTIVITY_KINDS = {"agent", "alert", "report", "llm_call", "drift", "notification", "retraining"}
 
 
 @dataclass(frozen=True)
@@ -136,6 +138,13 @@ class Ledger:
                     run_id TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL,
                     record TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS activity (
+                    event_id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL,
+                    kind TEXT NOT NULL, location TEXT NOT NULL, issue TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL, record TEXT NOT NULL,
+                    FOREIGN KEY (run_id) REFERENCES agent_state
+                );
+                CREATE INDEX IF NOT EXISTS activity_lookup ON activity(kind, location, issue);
             """)
 
     @contextmanager
@@ -300,10 +309,103 @@ class Ledger:
                 raise ValueError("latest completed issue failed readback verification")
             return {**dict(row), "health": "healthy"}, list(records.values())
 
+    def past_forecasts(self, location, output, horizon, start, end, model_version):
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT record FROM forecasts JOIN issues USING (location, issue, portfolio)
+                   WHERE location=? AND output=? AND horizon=? AND state='completed'
+                     AND issue BETWEEN ? AND ? AND json_extract(record, '$.status')='ok'
+                     AND json_extract(record, '$.model_version')=? ORDER BY issue, portfolio""",
+                (
+                    location,
+                    output,
+                    horizon,
+                    time_key(start - horizon * HOUR),
+                    time_key(end - horizon * HOUR),
+                    model_version,
+                ),
+            )
+            return [json.loads(row["record"]) for row in rows]
+
     def load_state(self, run_id):
         with self.connect() as db:
             row = db.execute("SELECT record FROM agent_state WHERE run_id=?", (run_id,)).fetchone()
         return AgentState.restore(json.loads(row["record"])) if row is not None else None
+
+    def record_activity(self, run_id, event_id, kind, record):
+        with self.connect(write=True) as db:
+            return self._record_activity(db, run_id, event_id, kind, record)
+
+    def _record_activity(self, db, run_id, event_id, kind, record):
+        if kind not in ACTIVITY_KINDS or not REF.fullmatch(event_id):
+            raise ValueError("invalid activity kind or identity")
+        state = db.execute("SELECT record FROM agent_state WHERE run_id=?", (run_id,)).fetchone()
+        if state is None:
+            raise ValueError("activity requires a saved agent run")
+        issue = AgentState.restore(json.loads(state["record"])).issue
+        db.execute(
+            "INSERT INTO activity VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            (
+                event_id,
+                run_id,
+                kind,
+                issue.location,
+                time_key(issue.issue),
+                time_key(datetime.now(UTC)),
+                payload(record),
+            ),
+        )
+        row = db.execute("SELECT * FROM activity WHERE event_id=?", (event_id,)).fetchone()
+        if row["kind"] != kind or row["location"] != issue.location:
+            raise ValueError("activity identity belongs to a different kind or location")
+        return self.activity_row(row)
+
+    def latest_alert(self, location, rule, policy):
+        with self.connect() as db:
+            row = self._latest_alert(db, location, rule, policy)
+            return self.activity_row(row) if row else None
+
+    @staticmethod
+    def _latest_alert(db, location, rule, policy):
+        return db.execute(
+            """SELECT * FROM activity WHERE kind='alert' AND location=?
+               AND json_extract(record, '$.rule')=?
+               AND json_extract(record, '$.threshold_version')=?
+               ORDER BY issue DESC, recorded_at DESC, event_id DESC LIMIT 1""",
+            (location, rule, policy),
+        ).fetchone()
+
+    def record_alert(self, state, event_id, record, expected):
+        with self.connect(write=True) as db:
+            prior = self._latest_alert(
+                db,
+                state.issue.location,
+                record["rule"],
+                record["threshold_version"],
+            )
+            if (prior["event_id"] if prior else None) != expected:
+                return None
+            if prior and prior["issue"] >= time_key(state.issue.issue):
+                return None
+            return self._record_activity(db, state.run_id, event_id, "alert", record)
+
+    @staticmethod
+    def activity_row(row):
+        return {**dict(row), "schema_version": 1, "record": json.loads(row["record"])}
+
+    def activity_event(self, event_id):
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM activity WHERE event_id=?", (event_id,)).fetchone()
+            return self.activity_row(row) if row is not None else None
+
+    def activities(self, kind, *, run_id=None, location=None):
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT * FROM activity WHERE kind=? AND (? IS NULL OR run_id=?) "
+                "AND (? IS NULL OR location=?) ORDER BY issue, recorded_at, event_id",
+                (kind, run_id, run_id, location, location),
+            )
+            return [self.activity_row(row) for row in rows]
 
     def save_state(self, state):
         with self.connect(write=True) as db:
