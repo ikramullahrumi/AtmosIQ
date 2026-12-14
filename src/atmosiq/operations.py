@@ -49,6 +49,22 @@ def local_captures(root):
     return capture_inputs(captures)
 
 
+def load_inputs(args, issue):
+    if args.input_file is None:
+        return local_captures(args.captures)
+    saved = json.loads(args.input_file.read_bytes())
+    if saved["schema_version"] != 1 or saved["cutoff"] != time_key(issue.cutoff):
+        raise ValueError("capture export uses a different acquisition cutoff")
+    return capture_inputs(saved["rows"])
+
+
+def load_predictors(args, manifest):
+    if args.packages is None:
+        return {}
+    packages = read_packages(args.packages, args.comparison, allow_missing=True)
+    return predictors(packages, manifest)
+
+
 def run_issue(args):
     manifest = routing()
     issue = Issue(CITY, args.issue, args.cutoff, args.portfolio_version)
@@ -81,17 +97,8 @@ def run_issue(args):
                     ),
                 )
             )
-    if args.input_file is not None:
-        saved = json.loads(args.input_file.read_bytes())
-        if saved["schema_version"] != 1 or saved["cutoff"] != time_key(issue.cutoff):
-            raise ValueError("capture export uses a different acquisition cutoff")
-        records = capture_inputs(saved["rows"])
-    else:
-        records = local_captures(args.captures)
-    models = {}
-    if args.packages is not None:
-        packages = read_packages(args.packages, args.comparison, allow_missing=True)
-        models = predictors(packages, manifest)
+    records = load_inputs(args, issue)
+    models = load_predictors(args, manifest)
     database.reserve(issue)
     if state is not None:
         state = database.save_state(
