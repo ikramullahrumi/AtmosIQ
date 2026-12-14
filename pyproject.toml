@@ -19,6 +19,7 @@ lstm = ["torch==2.15.0+cpu", "numpy==2.5.5", "scikit-learn==1.10.0", "psutil==7.
 explain = ["shap==0.54.1"]
 store = ["hopsworks[python]==5.2.1", "pandas>=2.2"]
 agents = ["langgraph==1.0.10", "langsmith==0.16.12"]
+dashboard = ["streamlit==1.68.0", "plotly==7.2.0", "pandas>=2.2,<4"]
 
 [project.scripts]
 atmosiq = "atmosiq.cli:main"
