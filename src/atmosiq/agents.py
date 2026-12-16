@@ -7,6 +7,7 @@ from collections import Counter
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from time import monotonic
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -178,12 +179,14 @@ class Agents:
             state = data["shared"]
             if name in state.checkpoints:
                 return data
+            started = monotonic()
             try:
                 next_state, outcome = handler(state)
             except (OSError, ValueError, RuntimeError, KeyError, TypeError):
                 error = f"{name}_failed"
                 next_state = replace(state, error_codes=(*state.error_codes, error))
                 outcome = {"status": "failed", "reason": error}
+            outcome["duration_ms"] = round((monotonic() - started) * 1000)
             identity = event_id("node", state.run_id, name)
             if outcome["status"] == "failed":
                 identity = event_id("node_failure", state.run_id, name, state.revision)

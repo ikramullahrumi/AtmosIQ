@@ -22,8 +22,10 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
       - run: python -m pip install .
@@ -41,7 +43,7 @@ jobs:
           python -m atmosiq.cli collect --scheduled-hour "$hour"
       - name: Retain the pilot capture or partial checkpoints
         if: always() && steps.collection.outputs.slot != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: lahore-slot-${{ steps.collection.outputs.slot }}-attempt-${{ github.run_attempt }}
           path: artifacts/lahore-live/${{ steps.collection.outputs.slot }}/
