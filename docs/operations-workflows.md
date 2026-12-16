@@ -34,6 +34,42 @@ and agent activity. Incomplete issues have an explicit operational record.
 Local failure diagnostics identify the stage. Forecasts and activities
 already verified in Hopsworks remain durable across runners.
 
+### Ledger recovery and retention
+
+The recovery worker checks a checkpoint in a temporary file beside the working
+ledger. It verifies SQLite integrity, schema, foreign keys, the UTC slot and the
+forecast records before closing the checkpoint and replacing the ledger with a
+single filesystem operation. A rejected checkpoint leaves the existing ledger
+in place and stops recovery with a bounded diagnostic code. The serialized
+writer uses standalone SQLite files. Recovery stops if the destination has a
+rollback journal, WAL or shared-memory file. A terminated process can leave an
+unused temporary sibling. Recovery never selects it as a checkpoint.
+
+New checkpoints record their slot explicitly. A legacy SQLite checkpoint can
+still be restored when its newest issue matches the requested slot and its
+retained records pass validation. A legacy completed issue with every row
+already pruned outside the retention window keeps its execution record and
+reports its forecast data as unavailable. Recovery does not infer an archive
+reference or historical health for those issues.
+
+Local forecast availability is separate from the recorded execution outcome.
+
+| Availability | Local meaning |
+| --- | --- |
+| Retained | A completed issue has all 192 verified forecast keys. Its forecast health can be healthy or degraded. |
+| Archived | The forecast rows were pruned after a matching durable private handoff was verified. The ledger retains the historical execution health, handoff reference and SHA-256. |
+| Incomplete | Execution has not completed successfully. The ledger preserves the recorded state and any available forecast rows. |
+| Unavailable | A recorded completion has missing rows and has no verified local archive reference. Historical completion is still recorded. |
+
+The eight-day window includes its lower boundary. Retention always preserves
+the latest healthy issue and keeps rows when no matching durable handoff can
+be verified. The archive reference and forecast deletion commit together in
+the checkpoint copy. A retry can use a matching handoff with verified private
+forecast rows, including after local pruning. A completion marker with missing
+or invalid private rows yields an unavailable result. Closed SQLite pages can
+be reused without reducing the uncompressed file size. Hosted storage growth
+and recovery under the protected owner configuration still need verification.
+
 The hosted writer verifies each exact upload using a download. Hopsworks
 feature-group writes still require a live readback test on the intended
 project. The scoped smoke reads one previously retained, verified capture
