@@ -115,6 +115,10 @@ class Agents:
         state = self.ledger.load_state(run_id)
         if state and state.issue != issue:
             raise ValueError("agent run is bound to a different acquisition cutoff")
+        if state and state.forecast_ref:
+            metadata, _ = self.ledger.read(issue)
+            if metadata["availability"] in ("archived", "unavailable"):
+                raise ValueError("forecast records require verified archive recovery")
         if state and "done" in state.checkpoints:
             return state
         if state is None:
@@ -222,6 +226,8 @@ class Agents:
         issue = state.issue
         self.ledger.reserve(issue)
         metadata, rows = self.ledger.read(issue)
+        if metadata["availability"] in ("archived", "unavailable"):
+            raise ValueError("forecast records require verified archive recovery")
         if metadata["state"] != "completed":
             try:
                 self.ledger.publish(issue, predict())

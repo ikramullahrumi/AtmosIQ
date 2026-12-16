@@ -2,10 +2,8 @@
 
 import argparse
 import base64
-import gzip
 import json
 import os
-import sqlite3
 import subprocess
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -17,13 +15,18 @@ from atmosiq.forecast import Issue, forecast, time_key
 from atmosiq.ingestion.capture_index import SLOT_FORMAT, rebuild_index
 from atmosiq.ingestion.operational import LIVE_SOURCES, collect_hour, read_issue
 from atmosiq.ingestion.storage import write_snapshot
-from atmosiq.ledger import Ledger
+from atmosiq.ledger import Ledger, forecast_record, issue_from_row, issue_health
+from atmosiq.ledger_checkpoint import (
+    CHECKPOINT_REASONS,
+    MAX_CHECKPOINT,
+    CheckpointError,
+    archive_reference,
+    private_ledger,
+)
 from atmosiq.publication import UNITS, canonical, digest, envelope
 from atmosiq.time import HOUR, LOCAL_TIME, timestamp, utc_hour
 
 CAPTURE_FILES = ("features.json", *(f"{source.name}.json" for source in LIVE_SOURCES))
-MAX_CHECKPOINT = 16_000_000
-MAX_LEDGER = 80_000_000
 HISTORY = 48
 COMPARISON = Path("artifacts/model-selection/review")
 PUBLIC_FIELDS = {
@@ -125,40 +128,6 @@ def restore_capture(root, slot, bundle):
         marker.unlink()
         raise
     return marker
-
-
-def private_ledger(path, target, *, now=None):
-    with sqlite3.connect(path) as source, sqlite3.connect(target) as copy:
-        source.backup(copy)
-        if now is not None:
-            # The hosted forecast groups retain older records. Keep the rolling drift window
-            # and the most recent healthy issue in the working checkpoint.
-            current = Ledger(target).latest_healthy(CITY)
-            protect = current[0]["issue"] if current else ""
-            copy.execute(
-                "DELETE FROM forecasts WHERE issue < ? AND issue <> ?",
-                (time_key(now - 8 * 24 * HOUR), protect),
-            )
-    data = target.read_bytes()
-    if len(data) > MAX_LEDGER:
-        raise ValueError("ledger checkpoint exceeds the configured workspace budget")
-    blob = gzip.compress(data, mtime=0)
-    if len(blob) > MAX_CHECKPOINT:
-        raise ValueError("ledger checkpoint exceeds the configured transport budget")
-    return blob
-
-
-def restore_ledger(path, blob):
-    import io
-
-    with gzip.GzipFile(fileobj=io.BytesIO(blob)) as source:
-        data = source.read(MAX_LEDGER + 1)
-    if len(data) > MAX_LEDGER or not data.startswith(b"SQLite format 3\0"):
-        raise ValueError("invalid ledger checkpoint")
-    path.write_bytes(data)
-    with sqlite3.connect(path) as db:
-        if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
-            raise ValueError("ledger checkpoint did not pass SQLite validation")
 
 
 def public_snapshot(ledger, issue, records, generated):
@@ -265,6 +234,12 @@ class Worker:
                 return False
             if result.returncode == 0:
                 return True
+            if command == "recover":
+                for reason in CHECKPOINT_REASONS:
+                    if result.stderr == f"ledger_checkpoint:{reason}\n".encode() or (
+                        result.stderr == f"ledger_checkpoint:{reason}\r\n".encode()
+                    ):
+                        raise CheckpointError(reason)
         raise RuntimeError(f"hosted {command} failed after two attempts")
 
     def pull(self, slot, root, ledger):
@@ -311,6 +286,71 @@ def reconcile_gaps(store, root, slot):
         )
 
 
+def checked_handoff(blob, slot):
+    """Verify the private records that support a publication or archived issue."""
+    try:
+        handoff = json.loads(blob)
+        metadata, result, rows = handoff["metadata"], handoff["result"], handoff["forecasts"]
+        issue = issue_from_row(metadata)
+        keys = {forecast_record(row, issue) for row in rows}
+        state = metadata["state"]
+        health = issue_health(state, rows)
+        if (
+            handoff["schema_version"] != 1
+            or metadata["schema_version"] != 1
+            or issue.issue != slot
+            or result["slot"] != time_key(slot)
+            or state not in ("completed", "incomplete", "failed")
+            or result["status"] != state
+            or len(keys) != len(rows)
+            or result["keys"] != len(rows)
+            or result["health"] != health
+            or metadata["health"] != health
+            or (state == "completed" and health == "unavailable")
+        ):
+            raise ValueError("inconsistent handoff")
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("private forecast handoff failed readback verification") from None
+    return handoff, issue
+
+
+def verified_archive(store, issue, records):
+    data = store.get(archive_reference(issue.issue))
+    if data is not None:
+        try:
+            handoff, saved_issue = checked_handoff(data, issue.issue)
+        except ValueError:
+            return None
+        if (
+            saved_issue == issue
+            and handoff["result"]["status"] == "completed"
+            and canonical(records)
+            == canonical(
+                sorted(handoff["forecasts"], key=lambda row: (row["output"], row["horizon"]))
+            )
+        ):
+            return data
+    return None
+
+
+def recover_completion(store, slot, marker):
+    data = store.get(archive_reference(slot))
+    if data is not None:
+        try:
+            handoff, _ = checked_handoff(data, slot)
+            if handoff["result"] == json.loads(marker):
+                return handoff["result"]
+        except (TypeError, ValueError):
+            pass
+    return {
+        "status": "unavailable",
+        "health": "unavailable",
+        "slot": time_key(slot),
+        "keys": 0,
+        "reason": "completion_without_verified_forecasts",
+    }
+
+
 def pipeline(
     store,
     work,
@@ -337,11 +377,12 @@ def pipeline(
     root, database = work / "captures", work / "ledger.sqlite"
     phase = "recovery"
     try:
-        if data := store.get(key(slot, "complete.json")):
-            return json.loads(data)
-        if data := store.get(key(slot, "handoff.json")):
+        if (data := store.get(key(slot, "complete.json"))) is not None:
+            return recover_completion(store, slot, data)
+        if (data := store.get(archive_reference(slot))) is not None:
             phase = "publication"
-            return publish(store, slot, json.loads(data))
+            handoff, _ = checked_handoff(data, slot)
+            return publish(store, slot, handoff)
         store.pull(slot, root, database)
         ledger = Ledger(database)
         reconcile_gaps(store, root, slot)
@@ -426,16 +467,24 @@ def pipeline(
         if store.get(key(slot, "ledger.sqlite.gz")) is None:
             store.put(
                 key(slot, "ledger.sqlite.gz"),
-                private_ledger(database, work / "copy.sqlite", now=slot),
+                private_ledger(
+                    database,
+                    work / "copy.sqlite",
+                    now=slot,
+                    find_archive=lambda issue, records: verified_archive(store, issue, records),
+                ),
             )
         store.put(key(slot, "handoff.json"), canonical(handoff))
         phase = "publication"
         return publish(store, slot, handoff)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         # This record is local diagnostics when the hosted service itself is unavailable.
+        failure = {"slot": time_key(slot), "status": "processing_failed", "phase": phase}
+        if isinstance(exc, CheckpointError):
+            failure["reason"] = exc.reason
         write_snapshot(
             work / "failure.json",
-            {"slot": time_key(slot), "status": "processing_failed", "phase": phase},
+            failure,
         )
         raise
 
@@ -491,10 +540,12 @@ def main(argv=None):
             samples=monitor_data.get("samples", []),
             wording=groq_wording(owner_confirmed=True) if args.live_llm else None,
         )
+    except CheckpointError as exc:
+        parser.exit(1, f"{exc}.\n")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"Hourly processing failed ({type(exc).__name__}).\n")
     print(json.dumps(result))
-    return 0
+    return int(result["status"] == "unavailable")
 
 
 if __name__ == "__main__":

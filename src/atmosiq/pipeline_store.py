@@ -13,7 +13,8 @@ from atmosiq.feature_store import (
     hosted_samples,
     ledger_sample,
 )
-from atmosiq.mlops import MAX_CHECKPOINT, capture_bundle, key, restore_capture, restore_ledger
+from atmosiq.ledger_checkpoint import MAX_CHECKPOINT, CheckpointError, restore_ledger
+from atmosiq.mlops import capture_bundle, key, restore_capture
 from atmosiq.publication import canonical, load
 from atmosiq.time import HOUR, timestamp
 
@@ -128,7 +129,7 @@ def recover(store, slot, root, database, hours):
             if store.get(key(when, "capture.json"), path):
                 restore_capture(root, when, json.loads(path.read_bytes()))
             if not restored and store.get(key(when, "ledger.sqlite.gz"), path):
-                restore_ledger(database, path.read_bytes())
+                restore_ledger(database, path.read_bytes(), slot=when)
                 restored = True
 
 
@@ -236,6 +237,8 @@ def main(argv=None):
                     publish_issue(json.loads(data.read_bytes()))
         elif args.command == "issue":
             publish_issue(json.loads(args.path.read_bytes()))
+    except CheckpointError as exc:
+        parser.exit(1, f"ledger_checkpoint:{exc.reason}\n")
     except Exception as exc:
         # SDK exceptions can contain endpoints or secret-bearing response text.
         parser.exit(1, f"Hosted pipeline {args.command} failed ({type(exc).__name__}).\n")
