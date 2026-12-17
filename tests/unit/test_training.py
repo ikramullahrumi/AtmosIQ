@@ -1,10 +1,12 @@
+import json
 from datetime import UTC, datetime, timedelta, timezone
 from unittest.mock import Mock
 
 import pytest
 
-from atmosiq.mlops import key
-from atmosiq.publication import UNITS, canonical, digest
+from atmosiq.forecast import ISSUE_KEYS, PROVIDER_MODELS, Forecast, Issue, time_key
+from atmosiq.mlops import key, publication_result
+from atmosiq.publication import UNITS, canonical, digest, envelope, project_forecasts
 from atmosiq.time import timestamp, utc_key
 from atmosiq.training import PARTITIONS, cohort, decision, drift_request, evaluate
 from atmosiq.training_job import run
@@ -186,6 +188,96 @@ def test_canonical_keys_preserve_boundaries_and_comparison_support():
         evaluate(evidence, candidate, incumbent)
 
 
+def drift_objects(slot, *, degraded=False):
+    stamp = time_key(slot)
+    pin = "a" * 64
+    issue = Issue("lahore", slot, slot, pin)
+    metadata = {
+        "location": "lahore",
+        "state": "completed",
+        "health": "degraded" if degraded else "healthy",
+    }
+    rows = []
+    for output, horizon in sorted(ISSUE_KEYS):
+        model = PROVIDER_MODELS[output == "us_aqi"] if degraded else "persistence"
+        rows.append(
+            Forecast(
+                output,
+                horizon,
+                0.0,
+                model,
+                pin,
+                "fallback" if degraded else "ok",
+                (f"{model}:{stamp}:{pin}",) if degraded else ("fixture:model",),
+                "fixture" if degraded else None,
+                "fixture" if degraded else None,
+            ).row(issue)
+        )
+    event = {"run_id": "fixture", "issue": stamp, "location": "lahore", "recorded_at": stamp}
+    activity = [
+        {
+            **event,
+            "kind": "drift",
+            "event_id": "drift-1",
+            "record": {
+                "status": "breach",
+                "reference": "fixture",
+                "type": "features",
+                "metric": "temperature_2m",
+            },
+        },
+        {
+            **event,
+            "kind": "retraining",
+            "event_id": "request-1",
+            "record": {"status": "pending_review", "drift_ref": "drift-1"},
+        },
+    ]
+    handoff = {
+        "schema_version": 2,
+        "feature_key": pin,
+        "metadata": {
+            **metadata,
+            "issue": stamp,
+            "cutoff": stamp,
+            "portfolio": pin,
+            "schema_version": 1,
+        },
+        "result": {
+            "slot": stamp,
+            "cutoff": stamp,
+            "acquisition": "verified",
+            "status": "completed",
+            "health": metadata["health"],
+            "run_id": "fixture",
+            "keys": len(rows),
+        },
+        "forecasts": rows,
+        "activity": activity,
+        "public": envelope(
+            {
+                "issue": {
+                    **metadata,
+                    "issue_time": stamp,
+                    "cutoff": stamp,
+                    "portfolio_version": pin,
+                },
+                "mode": "live",
+                "generated_at": stamp,
+                "forecasts": project_forecasts(rows, 2),
+                "current": [],
+                "activity": activity,
+            }
+        ),
+    }
+    handoff["publication_id"] = digest(handoff)
+    return {
+        key(slot, "handoff.json"): canonical(handoff),
+        key(slot, "public.json"): canonical(handoff["public"]),
+        key(slot, "complete.json"): canonical(publication_result(handoff)),
+    }
+
+
 @pytest.mark.parametrize("trigger", ["daily", "drift"])
 def test_invalid_cohort_cannot_invoke_adapter_or_publish_decision(sparse_cohort, trigger):
     plan, samples = sparse_cohort
@@ -194,27 +286,10 @@ def test_invalid_cohort_cannot_invoke_adapter_or_publish_decision(sparse_cohort,
         "samples": [*samples, *(dict(row, origin=offset_time(row["origin"])) for row in samples)],
     }
     slot = timestamp(plan["cutoff"])
-    objects = {
-        "plan.json": canonical(
-            {"schema_version": 1, "content": content, "sha256": digest(content)}
-        ),
-        key(slot, "handoff.json"): canonical(
-            {
-                "activity": [
-                    {
-                        "kind": "drift",
-                        "event_id": "drift-1",
-                        "record": {"status": "breach", "reference": "fixture"},
-                    },
-                    {
-                        "kind": "retraining",
-                        "event_id": "request-1",
-                        "record": {"status": "pending_review", "drift_ref": "drift-1"},
-                    },
-                ],
-            }
-        ),
-    }
+    objects = drift_objects(slot)
+    objects["plan.json"] = canonical(
+        {"schema_version": 1, "content": content, "sha256": digest(content)}
+    )
     store = Mock(spec=["get", "put"])
     store.get.side_effect = objects.get
     adapter = Mock(spec=["fit", "predict", "register", "promote", "publish"])
@@ -222,6 +297,57 @@ def test_invalid_cohort_cannot_invoke_adapter_or_publish_decision(sparse_cohort,
         run(store, slot, slot, trigger, "plan.json", adapter)
     assert adapter.mock_calls == []
     store.put.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("defect", "reason"),
+    [
+        ("stale", "drift_issue_stale"),
+        ("missing_marker", "drift_publication_unverified"),
+        ("changed_public", "drift_publication_unverified"),
+        ("different_issue", "drift_publication_unverified"),
+        ("degraded", "drift_forecast_ineligible"),
+    ],
+)
+def test_ineligible_drift_does_not_reach_training(defect, reason):
+    slot = START
+    as_of = slot + timedelta(hours=3) if defect == "stale" else slot
+    objects = drift_objects(slot, degraded=defect == "degraded")
+    if defect == "missing_marker":
+        del objects[key(slot, "complete.json")]
+    elif defect == "changed_public":
+        objects[key(slot, "public.json")] += b" "
+    elif defect == "different_issue":
+        identity = key(slot, "handoff.json")
+        handoff = json.loads(objects[identity])
+        handoff["activity"][0]["issue"] = time_key(slot - timedelta(hours=1))
+        del handoff["publication_id"]
+        handoff["publication_id"] = digest(handoff)
+        objects[identity] = canonical(handoff)
+    store = Mock(spec=["get", "put"])
+    store.get.side_effect = objects.get
+    adapter = Mock(spec=["fit", "predict"])
+    result = run(store, slot, as_of, "drift", "plan.json", adapter)
+    assert result["status"] == "skipped" and result["reasons"] == [reason]
+    assert adapter.mock_calls == []
+    assert all(call.args != ("plan.json",) for call in store.get.call_args_list)
+    store.put.assert_called_once_with(key(slot, "drift.json"), canonical(result))
+
+
+def test_verified_current_issue_retains_drift_eligibility_and_request_identity():
+    plan, samples = inputs()
+    slot = timestamp(plan["cutoff"])
+    objects = drift_objects(slot)
+    content = {"plan": plan, "samples": samples}
+    objects["plan.json"] = canonical(
+        {"schema_version": 1, "content": content, "sha256": digest(content)}
+    )
+    store = Mock(spec=["get", "put"])
+    store.get.side_effect = objects.get
+    result = run(store, slot, slot, "drift", "plan.json")
+    assert result["status"] == "skipped"
+    assert result["reasons"] == ["operational_candidate_adapter_unapproved"]
+    assert result["request_id"] == "request-1" and result["reference"] == "fixture"
 
 
 @pytest.mark.parametrize("family", ["sarimax", "random_forest", "lstm"])

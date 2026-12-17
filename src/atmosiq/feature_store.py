@@ -370,8 +370,10 @@ def _store_time(stamp: datetime) -> datetime:
     return stamp + timedelta(microseconds=(-stamp.microsecond) % 1000)
 
 
-def publish_sample(store, group: Group, rows: list[dict], make_frame, *, fresh_store=None) -> dict:
-    """Write the same bounded batch twice, then check its exact keys on readback."""
+def publish_sample(
+    store, group: Group, rows: list[dict], make_frame, *, fresh_store=None, verify_repeat=False
+) -> dict:
+    """Verify the exact stored batch after the routine write or explicit replay probe."""
     checked = checked_rows(group, rows)
     if not checked:
         raise ValueError(f"empty {group.name} sample")
@@ -383,7 +385,8 @@ def publish_sample(store, group: Group, rows: list[dict], make_frame, *, fresh_s
         online_enabled=False,
     )
     frame = make_frame(checked, group.columns)
-    for _ in range(2):
+    writes = 2 if verify_repeat else 1
+    for _ in range(writes):
         remote.insert(frame, operation="upsert", write_options={"wait_for_job": True})
     stamps = [row[group.event_time] for row in checked]
     if fresh_store is not None:
@@ -415,7 +418,7 @@ def publish_sample(store, group: Group, rows: list[dict], make_frame, *, fresh_s
         "group": group.name,
         "version": group.version,
         "sample_keys": len(expected),
-        "verified_upserts": 2,
+        "verified_upserts": writes,
     }
 
 
@@ -457,7 +460,7 @@ def make_frame(rows, columns):
 
 
 def hosted_smoke(raw: list[dict], features: list[dict]) -> list[dict]:
-    return hosted_samples(((RAW, raw), (FEATURES, features)))
+    return hosted_samples(((RAW, raw), (FEATURES, features)), verify_repeat=True)
 
 
 def hosted_feature_store():
@@ -471,15 +474,22 @@ def hosted_feature_store():
         ) from None
 
 
-def hosted_samples(groups):
+def hosted_samples(groups, *, verify_repeat=False):
     store = hosted_feature_store()
     evidence = []
     for group, rows in groups:
         if not 0 < len(rows) <= 500:
-            raise ValueError("hosted smoke requires a bounded nonempty sample")
+            raise ValueError("hosted publication requires a bounded nonempty sample")
         try:
             evidence.append(
-                publish_sample(store, group, rows, make_frame, fresh_store=hosted_feature_store)
+                publish_sample(
+                    store,
+                    group,
+                    rows,
+                    make_frame,
+                    fresh_store=hosted_feature_store,
+                    verify_repeat=verify_repeat,
+                )
             )
         except Exception as error:
             raise RuntimeError(

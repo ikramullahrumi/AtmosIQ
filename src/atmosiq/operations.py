@@ -140,7 +140,7 @@ def run_issue(args):
     }
 
 
-def hosted_feature_smoke(path):
+def hosted_features(path, *, verify_repeat=False):
     saved = read_issue(path)
     if saved is None:
         raise ValueError("expected a published, verified local capture")
@@ -149,9 +149,10 @@ def hosted_feature_smoke(path):
     row = json.loads(feature_path.read_bytes())
     feature = feature_record(row)
     if feature["track"] != "verified":
-        raise ValueError("hosted feature smoke requires verified issue-time inputs")
+        raise ValueError("hosted feature publication requires verified issue-time inputs")
     return hosted_samples(
-        ((CAPTURES, raw_at_issue(path, include_horizons=True)), (FEATURES, [feature]))
+        ((CAPTURES, raw_at_issue(path, include_horizons=True)), (FEATURES, [feature])),
+        verify_repeat=verify_repeat,
     )
 
 
@@ -234,10 +235,12 @@ def main(argv=None):
             )
             result = {"verified_capture_rows": len(rows)}
         elif args.command == "feature-smoke":
-            result = hosted_feature_smoke(args.capture)
+            result = hosted_features(args.capture, verify_repeat=True)
         elif args.command == "ledger-smoke":
             issue = Issue(CITY, args.issue, args.cutoff, args.portfolio_version)
-            result = hosted_samples(ledger_sample(*Ledger(args.ledger).read(issue)))
+            result = hosted_samples(
+                ledger_sample(*Ledger(args.ledger).read(issue)), verify_repeat=True
+            )
         elif args.command == "registry-smoke":
 
             def connect():

@@ -62,6 +62,10 @@ def collector(monkeypatch):
     return collect_fixture
 
 
+def outcome(work):
+    return json.loads((work / "outcome.json").read_bytes())
+
+
 def test_verified_hour_duplicate_recovery_and_public_readback(tmp_path, collector, monkeypatch):
     store = Store()
     first = tmp_path / "first"
@@ -70,6 +74,14 @@ def test_verified_hour_duplicate_recovery_and_public_readback(tmp_path, collecto
     result = pipeline(store, first, slot, now=now, collect=collector, fallback=UNITS, daily=True)
     assert result["status"] == "completed"
     assert result["health"] == "degraded" and result["keys"] == 192
+    assert result["acquisition"] == result["publication"] == "verified"
+    report = outcome(first)
+    assert (report["execution"], report["acquisition"], report["forecast"]) == (
+        "completed",
+        "verified",
+        "degraded",
+    )
+    assert report["publication"] == "verified" and report["forecast_keys"] == 192
     assert len(store.issues) == store.features_published == 1
     assert store.markers == [result["publication_id"]]
     published = load(store.files[key(slot, "public.json")])
@@ -81,8 +93,14 @@ def test_verified_hour_duplicate_recovery_and_public_readback(tmp_path, collecto
     assert len(published["current"]) == 8
     assert {item["kind"] for item in published["activity"]} >= {"agent", "report"}
     assert all("prompt" not in event["record"] for event in published["activity"])
+    assert any(
+        event["record"].get("acquisition") == "verified"
+        and event["record"].get("health") == "degraded"
+        for event in published["activity"]
+    )
     assert pipeline(store, tmp_path / "duplicate", slot, now=now, collect=collector) == result
     assert len(store.issues) == 1
+    assert outcome(tmp_path / "duplicate")["replayed"]
     next_slot = slot + timedelta(hours=1)
     fresh = tmp_path / "fresh"
     new = pipeline(
@@ -119,6 +137,9 @@ def test_hosted_interruption_resumes_same_handoff(tmp_path, collector):
     assert key(slot, "handoff.json") in store.files
     assert key(slot, "complete.json") not in store.files
     assert store.markers == []
+    failed = outcome(tmp_path / "broken")
+    assert failed["execution"] == failed["publication"] == "failed"
+    assert failed["acquisition"] == "verified" and failed["forecast"] == "degraded"
     store.reject = False
     result = pipeline(
         store,
@@ -128,6 +149,7 @@ def test_hosted_interruption_resumes_same_handoff(tmp_path, collector):
         collect=lambda *a, **k: pytest.fail("unexpected acquisition"),
     )
     assert result["health"] == "degraded"
+    assert outcome(tmp_path / "fresh")["publication"] == "verified"
     assert len(store.issues) == store.features_published == 1
 
 
@@ -145,6 +167,7 @@ def test_marker_without_complete_durable_forecasts_is_unavailable(tmp_path, coll
     result = pipeline(store, tmp_path / "fresh", slot, now=slot + timedelta(days=9))
     assert (result["status"], result["health"], result["keys"]) == ("unavailable", "unavailable", 0)
     assert result["reason"] == "completion_without_verified_forecasts"
+    assert outcome(tmp_path / "fresh")["publication"] == "incomplete"
     assert len(store.issues) == 1
 
 
@@ -225,7 +248,7 @@ def test_invalid_publication_is_rejected_before_any_write(published_issue, monke
     attempt = Store()
     monkeypatch.setattr(
         "atmosiq.pipeline_store.hosted_samples",
-        lambda *_: pytest.fail("invalid handoff reached the hosted writer"),
+        lambda *args, **kwargs: pytest.fail("invalid handoff reached the hosted writer"),
     )
     with pytest.raises(ValueError, match="handoff failed validation"):
         publish_issue(handoff)
@@ -279,6 +302,8 @@ def test_partial_publication_preserves_missing_keys_and_values(tmp_path, collect
     result = pipeline(store, tmp_path / "partial", slot, now=slot, collect=collector)
     content = load(store.files[key(slot, "public.json")])
     assert result["status"] == "incomplete" and result["health"] == "unavailable"
+    assert outcome(tmp_path / "partial")["forecast"] == "unavailable"
+    assert outcome(tmp_path / "partial")["publication"] == "verified"
     assert len(content["forecasts"]) == result["keys"]
     assert any(row["value"] is None for row in content["forecasts"])
     assert pipeline(store, tmp_path / "retry", slot, now=slot) == result
@@ -299,20 +324,30 @@ def test_publication_identity_rejects_changes_and_completion_checks_public_objec
 
 def test_hosted_issue_markers_require_verified_public_readback(published_issue, monkeypatch):
     _, slot, handoff = published_issue
-    batches = []
+    writes = []
+
+    def hosted_samples(groups, *, verify_repeat=False):
+        for group, _ in groups:
+            writes.extend([group.name] * (2 if verify_repeat else 1))
+
     monkeypatch.setattr(
         "atmosiq.pipeline_store.hosted_samples",
-        lambda groups: batches.extend(group.name for group, _ in groups),
+        hosted_samples,
     )
     store = Store()
     publish_issue(handoff)
-    assert "lahore_operational_issues" not in batches
+    routine = writes.copy()
+    assert routine and len(set(routine)) == len(routine)
+    assert "lahore_operational_issues" not in writes
     with pytest.raises(ValueError, match="public snapshot required"):
         publish_markers(store, handoff)
-    assert "lahore_operational_issues" not in batches
+    assert writes == routine
     store.put(key(slot, "public.json"), canonical(handoff["public"]))
     publish_markers(store, handoff)
-    assert batches[-1] == "lahore_operational_issues"
+    assert writes == [*routine, "lahore_forecast_issues", "lahore_operational_issues"]
+    writes.clear()
+    publish_issue(handoff, verify_repeat=True)
+    assert writes == [name for name in routine for _ in range(2)]
 
 
 def test_missed_acquisition_and_provider_failure(tmp_path):
@@ -326,6 +361,18 @@ def test_missed_acquisition_and_provider_failure(tmp_path):
         collect=lambda *a, **k: pytest.fail("past acquisition attempted"),
     )
     assert late["status"] == "missed_acquisition"
+    missed = outcome(tmp_path / "late")
+    assert (
+        missed["execution"],
+        missed["acquisition"],
+        missed["forecast"],
+        missed["publication"],
+    ) == (
+        "completed",
+        "missed",
+        "unavailable",
+        "not_attempted",
+    )
     assert key(slot, "capture.json") not in store.files
 
     def fail(*args, **kwargs):
@@ -334,4 +381,15 @@ def test_missed_acquisition_and_provider_failure(tmp_path):
     with pytest.raises(OSError):
         pipeline(store, tmp_path / "outage", slot, now=slot, collect=fail)
     assert (tmp_path / "outage/failure.json").exists()
+    assert outcome(tmp_path / "outage")["acquisition"] == "incomplete"
     assert not store.issues
+
+
+def test_incomplete_collection_has_no_publication_outcome(tmp_path):
+    store, slot = Store(), HOUR_UTC
+    with pytest.raises(RuntimeError, match="did not produce a complete issue"):
+        pipeline(store, tmp_path, slot, now=slot, collect=lambda *a, **k: {"status": "incomplete"})
+    report = outcome(tmp_path)
+    assert report["execution"] == "failed" and report["acquisition"] == "incomplete"
+    assert report["forecast"] == "unavailable" and report["publication"] == "not_attempted"
+    assert key(slot, "complete.json") not in store.files

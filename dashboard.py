@@ -742,6 +742,9 @@ def monitoring():
     notice(content)
     agent, llm, drift = st.tabs(["Workflow history", "LLM activity", "Drift and requests"])
     with agent:
+        st.caption(
+            "Activity is for this snapshot. See workflow diagnostics for missed or failed runs."
+        )
         rows = events(content, "agent")
         if rows:
             st.dataframe(
@@ -752,9 +755,10 @@ def monitoring():
                             "Issue (PKT)": local(item["issue"]),
                             "Agent": item["record"].get("agent"),
                             "Status": item["record"].get("status"),
+                            "Acquisition": item["record"].get("acquisition"),
                             "Duration (ms)": item["record"].get("duration_ms"),
                             "Forecast keys": item["record"].get("actual_keys"),
-                            "Health": item["record"].get("health"),
+                            "Forecast health": item["record"].get("health"),
                         }
                         for item in rows
                     ]

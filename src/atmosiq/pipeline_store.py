@@ -133,7 +133,7 @@ def recover(store, slot, root, database, hours):
                 restored = True
 
 
-def publish_issue(handoff):
+def publish_issue(handoff, *, verify_repeat=False):
     validate_handoff(handoff)
     metadata, rows = handoff["metadata"], handoff["forecasts"]
     result = publication_result(handoff)
@@ -167,7 +167,7 @@ def publish_issue(handoff):
     if metadata["state"] == "completed":
         records, _ = ledger_sample(metadata, rows)
         groups.append(records)
-    return hosted_samples(groups)
+    return hosted_samples(groups, verify_repeat=verify_repeat)
 
 
 def publish_markers(dataset, handoff):
@@ -228,12 +228,12 @@ def main(argv=None):
         elif args.command == "recover":
             recover(dataset, args.slot, args.root, args.ledger, args.hours)
         elif args.command in ("features", "smoke"):
-            from atmosiq.operations import hosted_feature_smoke
+            from atmosiq.operations import hosted_features
 
             capture_bundle(args.path)
-            hosted_feature_smoke(args.path)
+            hosted_features(args.path, verify_repeat=args.command == "smoke")
         elif args.command == "check":
-            from atmosiq.operations import hosted_feature_smoke
+            from atmosiq.operations import hosted_features
 
             with TemporaryDirectory() as scratch:
                 root = Path(scratch)
@@ -245,9 +245,9 @@ def main(argv=None):
                 if dataset.get(key(args.slot, "handoff.json"), data):
                     handoff = json.loads(data.read_bytes())
                     validate_handoff(handoff, args.slot)
-                hosted_feature_smoke(marker)
+                hosted_features(marker, verify_repeat=True)
                 if handoff is not None:
-                    publish_issue(handoff)
+                    publish_issue(handoff, verify_repeat=True)
         elif args.command == "issue":
             publish_issue(json.loads(args.path.read_bytes()))
         elif args.command == "issue-marker":
