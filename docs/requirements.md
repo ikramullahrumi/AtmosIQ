@@ -126,3 +126,15 @@ The two assignment briefs, the three mentor notes, and the concept slides and sp
 | AtmosIQ design | R08 adds horizons +1 through +23 and sets target-availability checks. R12 adds horizon-specific and aggregate reporting. R17 and R26 specify a complete hourly dashboard issue. R21 adds reliability controls. R33–R40 and R44–R45 record engineering practices and evidence, including the held-out test, provenance, rain-event scoring, and feature windows. |
 
 Open source questions include the submission timezone, any later instructions on the hourly dashboard layout, and the handbook's original requirement mapping. The reviewed material established no additional disclosure policy.
+
+## Operational recovery evidence
+
+The recovery and retention change was integrated into `develop` in [PR #47](https://github.com/ikramullahrumi/AtmosIQ/pull/47). The acceptance evidence below covers the tested recovery paths. Hosted recovery and operational model compatibility still require separate verification.
+
+| Requirement | Integrated evidence | Outstanding acceptance evidence |
+| --- | --- | --- |
+| R16 | A fresh process restores a verified SQLite checkpoint and recovers previously persisted workflow state. Rejected checkpoints leave the working ledger intact. | Recovery and resume on separate hosted runners. |
+| R17 | A locally completed issue requires all 192 forecast keys. Retention preserves the latest healthy issue. A retry requires verified private forecast rows before accepting a completion marker. | Hosted Feature Store and Model Registry verification, operational model compatibility, and public/private publication parity. |
+| R22 | Retention keeps historical execution outcomes, provenance and the reference and checksum of a verified private archive. | Hosted activity readback and the full logging acceptance checks. |
+| R35 | Repeated restores and interrupted retention are covered by tests. An archive reference and the removal of local forecast rows commit together. | Hosted interruption recovery and sustained checkpoint storage measurements. |
+| R40 | Fixtures exercise corrupt and truncated checkpoints, schema and slot mismatches, interruption, active journals and failed replacement. Recovery reports a bounded reason for checkpoint rejection. | Protected hosted recovery and the remaining end-to-end upstream failure scenarios. |

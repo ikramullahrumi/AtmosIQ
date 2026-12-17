@@ -208,6 +208,44 @@ def test_valid_historical_activity_and_legacy_readback():
     assert load(canonical({"schema_version": 1, "sha256": digest(content), "content": content}))
 
 
+@pytest.mark.parametrize(
+    ("output", "value"),
+    [
+        ("rain_probability", 1.5),
+        ("precipitation", -0.1),
+        ("relative_humidity_2m", 101),
+        ("wind_speed_10m", -1),
+        ("uv_index", -1),
+        ("us_aqi", -1),
+        ("wind_direction_10m", 360),
+    ],
+)
+@pytest.mark.parametrize("section", ["current", "forecasts"])
+def test_domain_bounds_apply_to_producer_and_reader(output, value, section):
+    content = live_fixture()
+    row = next(row for row in content[section] if row["output"] == output)
+    row["value"] = value
+    with pytest.raises(ValueError):
+        envelope(content)
+    with pytest.raises(ValueError):
+        load(canonical({"schema_version": 2, "content": content, "sha256": digest(content)}))
+
+
+def test_historical_alert_remains_readable_and_unknown_category_fails():
+    content = live_fixture()
+    alert = next(event for event in content["activity"] if event["kind"] == "alert")
+    alert["run_id"] = "historical-advisory"
+    for field in ("issue", "recorded_at"):
+        alert[field] = (timestamp(alert[field]) - timedelta(hours=3)).isoformat()
+    alert["record"]["triggers"] = [dict(trigger) for trigger in alert["record"]["triggers"]]
+    for trigger in alert["record"]["triggers"]:
+        trigger["valid_time"] = (timestamp(trigger["valid_time"]) - timedelta(hours=3)).isoformat()
+    assert load(canonical(envelope(content))) == content
+    alert["record"]["category"] = "unrecognized"
+    with pytest.raises(ValueError, match="advisory"):
+        envelope(content)
+
+
 def test_version_two_requires_a_pinned_model_generation():
     content = live_fixture()
     row = next(row for row in content["forecasts"] if row["method"] == "trained_model")
@@ -333,7 +371,9 @@ def test_https_reader_bounds_oversized_response(monkeypatch):
 
     from io import BytesIO
 
-    monkeypatch.setattr(sys, "stdin", type("Input", (), {"buffer": BytesIO(b"https://example.org")})())
+    monkeypatch.setattr(
+        sys, "stdin", type("Input", (), {"buffer": BytesIO(b"https://example.org")})()
+    )
     monkeypatch.setattr(snapshot_transport, "build_opener", lambda _: Opener())
     assert snapshot_transport.main() == 2
 

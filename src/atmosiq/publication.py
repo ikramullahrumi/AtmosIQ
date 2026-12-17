@@ -6,6 +6,7 @@ import re
 from datetime import timedelta
 from math import isfinite
 
+from atmosiq.domain import FIELDS, RAIN_OCCURRENCE
 from atmosiq.time import timestamp, utc_hour
 
 VERSION = 2
@@ -33,6 +34,26 @@ STATES = {"pending", "incomplete", "failed", "completed"}
 KINDS = {"agent", "alert", "report", "llm_call", "drift", "notification", "retraining"}
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.-]+")
 CHECKSUM = re.compile(r"[a-f0-9]{64}")
+ALERT_CATEGORIES = {"air_quality", "temperature", "precipitation", "humidity", "uv", "wind"}
+ACTIVITY_FIELDS = {
+    "agent": ("agent", "status"),
+    "report": ("title", "trigger", "text"),
+    "llm_call": ("agent", "status"),
+    "drift": ("metric", "type", "status"),
+    "notification": ("drift_ref", "status"),
+    "retraining": ("drift_ref", "status"),
+}
+FORECAST_FIELDS = (
+    "output",
+    "horizon",
+    "valid_time",
+    "status",
+    "value",
+    "model",
+    "model_version",
+    "provenance",
+    "fallback_reason",
+)
 
 
 def canonical(value):
@@ -46,7 +67,19 @@ def digest(value):
 
 
 def finite(value):
-    return type(value) in (int, float) and isfinite(value)
+    try:
+        return type(value) in (int, float) and isfinite(value)
+    except OverflowError:
+        return False
+
+
+def valid_value(output, value):
+    if not finite(value):
+        return False
+    if output == "wind_direction_10m":
+        return 0 <= value < 360
+    _, lower, upper = FIELDS[RAIN_OCCURRENCE if output == "rain_probability" else output]
+    return (lower is None or lower <= value) and (upper is None or value <= upper)
 
 
 def text(value):
@@ -59,6 +92,19 @@ def forecast_method(model, mode):
     if model in PROVIDER_TYPES:
         return "provider_fallback"
     return MODEL_METHODS.get(model)
+
+
+def project_forecasts(records, version):
+    projected = []
+    for row in sorted(records, key=lambda item: (item["output"], item["horizon"])):
+        forecast = {field: row[field] for field in FORECAST_FIELDS}
+        forecast["unit"] = UNITS[row["output"]]
+        if version == VERSION:
+            forecast.update(
+                issue_time=row["issue_time"], method=forecast_method(row["model"], "live")
+            )
+        projected.append(forecast)
+    return projected
 
 
 def validate_provenance(row, mode, cutoff, version):
@@ -103,21 +149,30 @@ def validate_provenance(row, mode, cutoff, version):
 
 
 def validate_activity_payload(kind, record, issue):
+    if kind == "alert":
+        required = ("title", "threshold_source", "alert_id", "unit", "transition")
+    else:
+        required = ACTIVITY_FIELDS[kind]
+    if not all(text(record.get(field)) for field in required):
+        raise ValueError("activity record is missing required fields")
     if kind not in ("alert", "report"):
         return
-    if not text(record.get("title")):
-        raise ValueError("alert or report requires a title")
     if kind == "report":
-        strings = ("trigger", "text")
         lists = ("alert_refs",)
     else:
-        strings = ("threshold_source", "category", "alert_id")
         lists = ("limitations",)
-        guidance, triggers = record.get("guidance", {}), record.get("triggers", [])
+        guidance, triggers = record.get("guidance"), record.get("triggers")
+        thresholds = record.get("thresholds")
         if (
-            not isinstance(guidance, dict)
+            record.get("category") not in ALERT_CATEGORIES
+            or record["transition"] not in ("opened", "escalated", "resolved")
+            or type(record.get("severity")) is not int
+            or record["severity"] < 0
+            or not isinstance(guidance, dict)
             or not all(isinstance(value, str) for value in guidance.values())
-            or not isinstance(record.get("thresholds", []), list)
+            or not isinstance(thresholds, list)
+            or not thresholds
+            or not all(finite(value) for value in thresholds)
             or not isinstance(triggers, list)
         ):
             raise ValueError("invalid advisory guidance")
@@ -126,11 +181,10 @@ def validate_activity_payload(kind, record, issue):
             if (
                 not issue < valid <= issue + timedelta(hours=24)
                 or not text(row["model"])
-                or row["value"] is not None and not finite(row["value"])
+                or row["value"] is not None
+                and not finite(row["value"])
             ):
                 raise ValueError("invalid advisory forecast reference")
-    if any(key in record and not isinstance(record[key], str) for key in strings):
-        raise ValueError("invalid activity provenance")
     for key in lists:
         values = record.get(key, [])
         if not isinstance(values, list) or not all(text(value) for value in values):
@@ -198,9 +252,8 @@ def validate(content, *, version=VERSION):
                 or key in keys
                 or status not in STATUSES
                 or timestamp(row["valid_time"]) != origin + timedelta(hours=horizon)
-                or (status in ("ok", "fallback")) != finite(value)
-                or value is not None
-                and not finite(value)
+                or (status in ("ok", "fallback")) != (value is not None)
+                or (value is not None and not valid_value(output, value))
                 or (status == "undefined" and output != "wind_direction_10m")
             ):
                 raise ValueError("invalid forecast row")
@@ -241,7 +294,7 @@ def validate(content, *, version=VERSION):
             row["output"] not in UNITS
             or row["output"] in current_keys
             or row["unit"] != UNITS[row["output"]]
-            or not finite(row["value"])
+            or not valid_value(row["output"], row["value"])
             or timestamp(row["valid_time"]) != origin
             or not acquired <= available <= cutoff
             or record_type not in ("observation", "modeled_estimate", "provider_forecast")
@@ -272,7 +325,8 @@ def validate(content, *, version=VERSION):
             or not isinstance(activity["record"], dict)
             or activity_issue != utc_hour(activity_issue)
             or not activity_issue <= min(origin, recorded)
-            or run in runs and runs[run] != activity_issue
+            or run in runs
+            and runs[run] != activity_issue
             or activity.get("location", "lahore") != "lahore"
             or (version == VERSION and activity.get("location") != "lahore")
             or (version == VERSION and recorded > generated)

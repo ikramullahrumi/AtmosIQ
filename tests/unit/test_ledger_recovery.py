@@ -14,7 +14,7 @@ from atmosiq.forecast import ISSUE_KEYS, PROVIDER_MODELS, Forecast, Issue, time_
 from atmosiq.ledger import Ledger
 from atmosiq.mlops import key, pipeline, verified_archive
 from atmosiq.pipeline_store import recover
-from atmosiq.publication import canonical
+from atmosiq.publication import canonical, digest, project_forecasts
 
 SLOT = datetime(2026, 12, 10, tzinfo=UTC)
 
@@ -30,10 +30,14 @@ def seed(ledger, slot, *, degraded=False):
             output,
             horizon,
             0.0,
-            PROVIDER_MODELS[0] if degraded else "persistence",
+            PROVIDER_MODELS[output == "us_aqi"] if degraded else "persistence",
             "fixture",
             "fallback" if degraded else "ok",
-            ("fixture:source",),
+            (
+                f"{PROVIDER_MODELS[output == 'us_aqi']}:{time_key(issue.cutoff)}:{'a' * 64}"
+                if degraded
+                else "fixture:source",
+            ),
             "fixture" if degraded else None,
             "fixture" if degraded else None,
         )
@@ -50,16 +54,37 @@ def archive(store, ledger, issue):
         "status": metadata["state"],
         "health": metadata["health"],
         "keys": len(rows),
+        "run_id": "fixture",
     }
+    content = {
+        "mode": "live",
+        "generated_at": time_key(issue.cutoff),
+        "issue": {
+            "location": issue.location,
+            "issue_time": time_key(issue.issue),
+            "cutoff": time_key(issue.cutoff),
+            "portfolio_version": issue.portfolio_version,
+            "state": metadata["state"],
+            "health": metadata["health"],
+        },
+        "forecasts": project_forecasts(rows, 1),
+        "current": [],
+        "activity": [],
+    }
+    public = {"schema_version": 1, "content": content, "sha256": digest(content)}
     payload = canonical(
         {
             "schema_version": 1,
             "metadata": metadata,
             "forecasts": rows,
             "result": result,
+            "activity": [],
+            "feature_key": "a" * 64,
+            "public": public,
         }
     )
     store.put(key(issue.issue, "handoff.json"), payload)
+    store.put(key(issue.issue, "public.json"), canonical(public))
     store.put(key(issue.issue, "complete.json"), canonical(result))
     return result
 
