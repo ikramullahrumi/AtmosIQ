@@ -134,7 +134,37 @@ The recovery and retention change was integrated into `develop` in [PR #47](http
 | Requirement | Integrated evidence | Outstanding acceptance evidence |
 | --- | --- | --- |
 | R16 | A fresh process restores a verified SQLite checkpoint and recovers previously persisted workflow state. Rejected checkpoints leave the working ledger intact. | Recovery and resume on separate hosted runners. |
-| R17 | A locally completed issue requires all 192 forecast keys. Retention preserves the latest healthy issue. A retry requires verified private forecast rows before accepting a completion marker. | Hosted Feature Store and Model Registry verification, operational model compatibility, and public/private publication parity. |
+| R17 | A locally completed issue requires all 192 forecast keys. Retention preserves the latest healthy issue. A retry requires verified private forecast rows before accepting a completion marker. | Hosted Feature Store and Model Registry verification, operational model compatibility, and public/private parity on hosted storage. |
 | R22 | Retention keeps historical execution outcomes, provenance and the reference and checksum of a verified private archive. | Hosted activity readback and the full logging acceptance checks. |
 | R35 | Repeated restores and interrupted retention are covered by tests. An archive reference and the removal of local forecast rows commit together. | Hosted interruption recovery and sustained checkpoint storage measurements. |
 | R40 | Fixtures exercise corrupt and truncated checkpoints, schema and slot mismatches, interruption, active journals and failed replacement. Recovery reports a bounded reason for checkpoint rejection. | Protected hosted recovery and the remaining end-to-end upstream failure scenarios. |
+
+## Dashboard integration evidence
+
+[PR #45](https://github.com/ikramullahrumi/AtmosIQ/pull/45) integrated the five dashboard views and the v2 snapshot reader into `develop`. The dashboard and forecasting dependency locks were exercised together on native Ubuntu and Windows. [Post-merge CI](https://github.com/ikramullahrumi/AtmosIQ/actions/runs/49974006888) passed all four jobs, including 245 tests on each operating system. The dashboard review exercised desktop and narrow layouts, keyboard navigation, and all five data states.
+
+| Requirement | Integrated evidence | Outstanding acceptance evidence |
+| --- | --- | --- |
+| R17, R26, R44 | The reviewed dashboard reads versioned forecast snapshots and displays the issue, horizon, recorded source and fallback status. Healthy, degraded, stale, partial and unavailable fixture states have distinct presentation. | Hosted readback, hosted public/private parity and operational model qualification. |
+| R28 | The dashboard displays verified explanation evidence with its recorded generation and scale. | Attribution limitations remain under issue #43. |
+| R40 | Regression fixtures verify source-keyed caching, bounded refresh and preservation of the last verified snapshot after a failed refresh. | Hosted response behavior and remaining upstream recovery checks. |
+| R25, R30, R32 | The integrated repository has a documented dashboard entry point and separate platform dependency locks. | A reproducible public host build, signed-out access and a verified end-to-end hosted run. |
+
+## Publication integrity evidence
+
+[PR #49](https://github.com/ikramullahrumi/AtmosIQ/pull/49) integrated the shared handoff and snapshot validation into `develop` at `088a7219a632e8ad9c95bf4d9a6271967f72d2f1`. [Post-merge CI](https://github.com/ikramullahrumi/AtmosIQ/actions/runs/50016867878)
+
+| Requirement | Integrated evidence | Outstanding acceptance evidence |
+| --- | --- | --- |
+| R17, R26, R44 | Public forecasts derive from the verified private rows for one issue. Fixtures verify all 192 expected keys, explicit partial and degraded states, physical bounds, and matching forecast identity, values, model and provenance. | Hosted round-trip parity and operational model qualification. |
+| R22, R23 | The publication path validates activity and verifies durable public readback before recording issue completion. Offline fixtures reject invalid handoffs before publication writes. | Hosted activity readback and Hopsworks verification. |
+| R40 | Fixtures cover interruption during valid publication, idempotent replay, rejected mismatches, and preservation of the last healthy issue. | Hosted interruption recovery and end-to-end operational verification. |
+
+## Operational cohort identity evidence
+
+Issue [#50](https://github.com/ikramullahrumi/AtmosIQ/issues/50) adds offline acceptance evidence for operational cohort identity. Integration and hosted qualification remain separate.
+
+| Requirement | Local acceptance evidence | Outstanding acceptance evidence |
+| --- | --- | --- |
+| R02, R08, R33 | Each forecast key uses one UTC origin, output and horizon. Equivalent timestamps cannot inflate per-partition coverage or qualify a sparse cohort. Fixtures retain expected UTC window boundaries and valid-time alignment. | Exact-commit integration CI and representative prospective cohorts. |
+| R10, R13, R37 | Malformed cohorts stop before adapter invocation or decision publication. Valid cohorts retain cutoff and target-maturity guards, masked comparison targets, and paired support on canonical keys. | Operational model and provider compatibility, hosted registry verification and authorized training. |

@@ -9,7 +9,7 @@ from statistics import mean
 
 from atmosiq.ingestion.storage import write_snapshot
 from atmosiq.publication import UNITS, digest, finite
-from atmosiq.time import HOUR, timestamp, utc_hour
+from atmosiq.time import HOUR, timestamp, utc_hour, utc_key
 
 FAMILIES = {"sarimax", "random_forest", "lstm"}
 PARTITIONS = ("fit", "calibration", "selection", "comparison")
@@ -45,15 +45,34 @@ def cohort(plan, samples):
     lookback_hours = plan["history_hours"]
     if type(lookback_hours) is not int or lookback_hours < 1:
         raise ValueError("declare the required history")
+    # Check identity before eligibility filters can hide a conflicting row.
+    identified = {}
+    for row in samples:
+        field, horizon = row["output"], row["horizon"]
+        if field not in outputs:
+            continue
+        if type(horizon) is not int or not 1 <= horizon <= 24:
+            raise ValueError("invalid operational forecast horizon")
+        origin = timestamp(row["origin"])
+        valid = timestamp(row["valid_time"])
+        if origin != utc_hour(origin) or valid != origin + horizon * HOUR:
+            raise ValueError("inconsistent operational forecast times")
+        key = utc_key(origin), field, horizon
+        if key in identified:
+            raise ValueError("duplicate operational sample")
+        identified[key] = origin, valid, row
+
     selected = {}
     coverage = Counter()
     invalid = Counter()
-    for row in samples:
-        field, horizon = row["output"], row["horizon"]
-        if field not in outputs or type(horizon) is not int or not 1 <= horizon <= 24:
-            continue
-        origin = timestamp(row["origin"])
-        valid = timestamp(row["valid_time"])
+    for key, (origin, valid, row) in identified.items():
+        field, horizon = key[1:]
+        capture, label_available = (
+            timestamp(row["input_acquired_at"]),
+            timestamp(row["target_acquired_at"]),
+        )
+        origin_cutoff = timestamp(row["origin_cutoff"])
+        history = timestamp(row["history_start"])
         partition = next(
             (name for name, (start, end) in windows.items() if start <= origin and valid < end),
             None,
@@ -65,17 +84,9 @@ def cohort(plan, samples):
         contract = outputs[field]
         source = row["target_source"], row["target_definition"], row["unit"]
         expected = contract["source"], contract["definition"], UNITS[field]
-        capture, label_available = (
-            timestamp(row["input_acquired_at"]),
-            timestamp(row["target_acquired_at"]),
-        )
-        origin_cutoff = timestamp(row["origin_cutoff"])
-        history = timestamp(row["history_start"])
         if (
-            origin != utc_hour(origin)
-            or origin != utc_hour(origin_cutoff)
+            origin != utc_hour(origin_cutoff)
             or origin < start
-            or valid != origin + horizon * HOUR
             or not history <= origin - (lookback_hours - 1) * HOUR
             or row["feature_schema"] != plan["feature_schema"]
             or row["input_product"] != plan["input_product"]
@@ -93,9 +104,6 @@ def cohort(plan, samples):
         ):
             invalid["ineligible_source_or_cutoff"] += 1
             continue
-        key = row["origin"], field, horizon
-        if key in selected:
-            raise ValueError("duplicate operational sample")
         selected[key] = partition, row
         coverage[(partition, field, horizon)] += 1
     shortfall = [
