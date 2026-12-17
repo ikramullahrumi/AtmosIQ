@@ -79,7 +79,7 @@ def run_issue(args):
         if state is not None and state.status == "completed":
             metadata, rows = database.read(issue)
             if metadata["state"] != "completed":
-                raise ValueError("completed workflow has no completed forecast issue")
+                raise ValueError("completed workflow requires verified forecast records")
             return {
                 "portfolio_version": manifest.version,
                 "forecast_keys": len(rows),
@@ -99,7 +99,10 @@ def run_issue(args):
             )
     records = load_inputs(args, issue)
     models = load_predictors(args, manifest)
-    database.reserve(issue)
+    if database.reserve(issue) == "completed":
+        metadata, _ = database.read(issue)
+        if metadata["availability"] != "retained":
+            raise ValueError("forecast records require verified archive recovery")
     if state is not None:
         state = database.save_state(
             replace(state, status="running", checkpoints=("forecast:reserved",))

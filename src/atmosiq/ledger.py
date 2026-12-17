@@ -111,9 +111,46 @@ def payload(data):
 
 
 def issue_health(state, records):
-    if state != "completed":
+    if state != "completed" or not complete_forecasts(records):
         return "unavailable"
     return "degraded" if any(row["model"] in PROVIDER_MODELS for row in records) else "healthy"
+
+
+def complete_forecasts(records):
+    return (
+        len(records) == len(ISSUE_KEYS)
+        and {(row["output"], row["horizon"]) for row in records} == ISSUE_KEYS
+        and all(row["status"] in COMPLETE_STATUSES for row in records)
+    )
+
+
+def forecast_record(record, issue):
+    forecast = Forecast(
+        record["output"],
+        record["horizon"],
+        record["value"],
+        record["model"],
+        record["model_version"],
+        record["status"],
+        tuple(record["provenance"]),
+        record["reason"],
+        record["fallback_reason"],
+    )
+    if forecast.row(issue) != record:
+        raise ValueError("forecast readback does not match its issue metadata")
+    return forecast.output, forecast.horizon
+
+
+def issue_from_row(row):
+    issue = Issue(
+        row["location"], timestamp(row["issue"]), timestamp(row["cutoff"]), row["portfolio"]
+    )
+    if (
+        issue.key != (row["location"], row["issue"], row["portfolio"])
+        or time_key(issue.cutoff) != row["cutoff"]
+    ):
+        raise ValueError("ledger issue times must use canonical UTC keys")
+    return issue
 
 
 class Ledger:
@@ -145,6 +182,12 @@ class Ledger:
                     FOREIGN KEY (run_id) REFERENCES agent_state
                 );
                 CREATE INDEX IF NOT EXISTS activity_lookup ON activity(kind, location, issue);
+                CREATE TABLE IF NOT EXISTS forecast_archive (
+                    location TEXT NOT NULL, issue TEXT NOT NULL, portfolio TEXT NOT NULL,
+                    health TEXT NOT NULL, reference TEXT NOT NULL, sha256 TEXT NOT NULL,
+                    PRIMARY KEY (location, issue, portfolio),
+                    FOREIGN KEY (location, issue, portfolio) REFERENCES issues
+                );
             """)
 
     @contextmanager
@@ -215,7 +258,8 @@ class Ledger:
                 issue.key,
             )
 
-    def rows(self, db, issue):
+    @staticmethod
+    def rows(db, issue):
         selected = db.execute(
             "SELECT output, horizon, record FROM forecasts WHERE location=? AND issue=? "
             "AND portfolio=? ORDER BY output, horizon",
@@ -224,19 +268,8 @@ class Ledger:
         rows = {}
         for entry in selected:
             record = json.loads(entry["record"])
-            forecast = Forecast(
-                record["output"],
-                record["horizon"],
-                record["value"],
-                record["model"],
-                record["model_version"],
-                record["status"],
-                tuple(record["provenance"]),
-                record["reason"],
-                record["fallback_reason"],
-            )
             key = entry["output"], entry["horizon"]
-            if (forecast.output, forecast.horizon) != key or forecast.row(issue) != record:
+            if forecast_record(record, issue) != key:
                 raise ValueError("forecast readback does not match its issue metadata")
             rows[key] = record
         return rows
@@ -246,11 +279,10 @@ class Ledger:
             return self._finish(db, issue)
 
     def _finish(self, db, issue):
-        self.metadata(db, issue)
-        rows = self.rows(db, issue)
-        complete = rows.keys() == ISSUE_KEYS and all(
-            row["status"] in COMPLETE_STATUSES for row in rows.values()
-        )
+        metadata = self.metadata(db, issue)
+        complete = complete_forecasts(list(self.rows(db, issue).values()))
+        if metadata["state"] == "completed" and not complete:
+            raise ValueError("completed forecast records require recovery")
         state = "completed" if complete else "incomplete"
         db.execute(
             "UPDATE issues SET state=?, error_code=NULL "
@@ -283,31 +315,58 @@ class Ledger:
             metadata = dict(self.metadata(db, issue))
             records = list(self.rows(db, issue).values())
             metadata["health"] = issue_health(metadata["state"], records)
+            if metadata["state"] != "completed":
+                metadata["availability"] = "incomplete"
+            elif metadata["health"] != "unavailable":
+                metadata["availability"] = "retained"
+            else:
+                archive = db.execute(
+                    "SELECT health, reference, sha256 FROM forecast_archive "
+                    "WHERE location=? AND issue=? AND portfolio=?",
+                    issue.key,
+                ).fetchone()
+                metadata["execution_state"] = metadata["state"]
+                metadata["state"] = metadata["availability"] = "unavailable"
+                if archive is not None and not records:
+                    metadata["state"] = metadata["availability"] = "archived"
+                    metadata["execution_health"] = archive["health"]
+                    metadata["archive"] = {
+                        "reference": archive["reference"],
+                        "sha256": archive["sha256"],
+                    }
             return metadata, records
+
+    @staticmethod
+    def healthy_issue(db, location):
+        row = db.execute(
+            """SELECT * FROM issues WHERE location=? AND state='completed'
+                   AND (SELECT count(*) FROM forecasts
+                       WHERE location=issues.location AND issue=issues.issue
+                       AND portfolio=issues.portfolio) = ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM forecasts
+                       WHERE location=issues.location AND issue=issues.issue
+                       AND portfolio=issues.portfolio AND (
+                           json_extract(record, '$.model') IN (?, ?)
+                           OR json_extract(record, '$.status')
+                               NOT IN ('ok', 'fallback', 'undefined')
+                       )
+                   ) ORDER BY issue DESC, cutoff DESC, portfolio LIMIT 1""",
+            (location, len(ISSUE_KEYS), *PROVIDER_MODELS),
+        ).fetchone()
+        return issue_from_row(row) if row is not None else None
 
     def latest_healthy(self, location):
         with self.connect() as db:
             db.execute("BEGIN")
-            row = db.execute(
-                """SELECT * FROM issues WHERE location=? AND state='completed'
-                   AND NOT EXISTS (
-                       SELECT 1 FROM forecasts
-                       WHERE location=issues.location AND issue=issues.issue
-                       AND portfolio=issues.portfolio AND json_extract(record, '$.model') IN (?, ?)
-                   ) ORDER BY issue DESC, cutoff DESC, portfolio LIMIT 1""",
-                (location, *PROVIDER_MODELS),
-            ).fetchone()
-            if row is None:
+            issue = self.healthy_issue(db, location)
+            if issue is None:
                 return None
-            issue = Issue(
-                location, timestamp(row["issue"]), timestamp(row["cutoff"]), row["portfolio"]
-            )
-            records = self.rows(db, issue)
-            if records.keys() != ISSUE_KEYS or any(
-                r["status"] not in COMPLETE_STATUSES for r in records.values()
-            ):
+            row = self.metadata(db, issue)
+            records = list(self.rows(db, issue).values())
+            if issue_health("completed", records) != "healthy":
                 raise ValueError("latest completed issue failed readback verification")
-            return {**dict(row), "health": "healthy"}, list(records.values())
+            return {**dict(row), "health": "healthy"}, records
 
     def past_forecasts(self, location, output, horizon, start, end, model_version):
         with self.connect() as db:
@@ -315,6 +374,9 @@ class Ledger:
                 """SELECT record FROM forecasts JOIN issues USING (location, issue, portfolio)
                    WHERE location=? AND output=? AND horizon=? AND state='completed'
                      AND issue BETWEEN ? AND ? AND json_extract(record, '$.status')='ok'
+                     AND (SELECT count(*) FROM forecasts AS all_rows
+                          WHERE all_rows.location=issues.location AND all_rows.issue=issues.issue
+                          AND all_rows.portfolio=issues.portfolio) = ?
                      AND json_extract(record, '$.model_version')=? ORDER BY issue, portfolio""",
                 (
                     location,
@@ -322,6 +384,7 @@ class Ledger:
                     horizon,
                     time_key(start - horizon * HOUR),
                     time_key(end - horizon * HOUR),
+                    len(ISSUE_KEYS),
                     model_version,
                 ),
             )

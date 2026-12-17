@@ -1,3 +1,4 @@
+import json
 from datetime import timedelta
 
 import pytest
@@ -7,7 +8,7 @@ from atmosiq.ingestion import operational
 from atmosiq.ledger import Ledger
 from atmosiq.mlops import key, pipeline
 from atmosiq.pipeline_store import recover
-from atmosiq.publication import UNITS, load
+from atmosiq.publication import UNITS, canonical, load
 
 
 class Store:
@@ -114,6 +115,23 @@ def test_hosted_interruption_resumes_same_handoff(tmp_path, collector):
     )
     assert result["health"] == "degraded"
     assert len(store.issues) == store.features_published == 1
+
+
+@pytest.mark.parametrize("remaining", [None, 0, 191])
+def test_marker_without_complete_durable_forecasts_is_unavailable(tmp_path, collector, remaining):
+    store, slot = Store(), HOUR_UTC
+    pipeline(store, tmp_path / "first", slot, now=slot, collect=collector, fallback=UNITS)
+    identity = key(slot, "handoff.json")
+    if remaining is None:
+        del store.files[identity]
+    else:
+        handoff = json.loads(store.files[identity])
+        handoff["forecasts"] = handoff["forecasts"][:remaining]
+        store.files[identity] = canonical(handoff)
+    result = pipeline(store, tmp_path / "fresh", slot, now=slot + timedelta(days=9))
+    assert (result["status"], result["health"], result["keys"]) == ("unavailable", "unavailable", 0)
+    assert result["reason"] == "completion_without_verified_forecasts"
+    assert len(store.issues) == 1
 
 
 def test_missed_acquisition_and_provider_failure(tmp_path):
