@@ -23,7 +23,19 @@ from atmosiq.ledger_checkpoint import (
     archive_reference,
     private_ledger,
 )
-from atmosiq.publication import UNITS, canonical, digest, envelope, forecast_method
+from atmosiq.publication import (
+    CHECKSUM,
+    KINDS,
+    UNITS,
+    VERSION,
+    canonical,
+    digest,
+    envelope,
+    load,
+    project_forecasts,
+    text,
+    validate_activity_payload,
+)
 from atmosiq.time import HOUR, LOCAL_TIME, timestamp, utc_hour
 
 CAPTURE_FILES = ("features.json", *(f"{source.name}.json" for source in LIVE_SOURCES))
@@ -130,8 +142,7 @@ def restore_capture(root, slot, bundle):
     return marker
 
 
-def public_snapshot(ledger, issue, records, generated):
-    metadata, rows = ledger.read(issue)
+def public_snapshot(ledger, issue, records, generated, metadata, rows):
     current = []
     aliases = {"rain_probability": "precipitation_probability"}
     for output, unit in UNITS.items():
@@ -167,34 +178,12 @@ def public_snapshot(ledger, issue, records, generated):
             selected.append(
                 {**event, "record": {key: record[key] for key in fields if key in record}}
             )
-    forecasts = [
-        {
-            **{
-                key: row[key]
-                for key in (
-                    "output",
-                    "horizon",
-                    "valid_time",
-                    "status",
-                    "value",
-                    "model",
-                    "model_version",
-                    "provenance",
-                    "fallback_reason",
-                )
-            },
-            "unit": UNITS[row["output"]],
-            "issue_time": time_key(issue.issue),
-            "method": forecast_method(row["model"], "live"),
-        }
-        for row in rows
-    ]
     published = max([generated, *(timestamp(event["recorded_at"]) for event in selected)])
     value = {
         "mode": "live",
         "generated_at": time_key(published),
         "current": current,
-        "forecasts": forecasts,
+        "forecasts": project_forecasts(rows, VERSION),
         "activity": selected,
         "issue": {
             "location": issue.location,
@@ -266,6 +255,11 @@ class Worker:
         outgoing.write_bytes(canonical(record))
         self.call("issue", outgoing)
 
+    def issue_marker(self, record):
+        outgoing = self.work / "issue-marker.json"
+        outgoing.write_bytes(canonical(record))
+        self.call("issue-marker", outgoing)
+
 
 def reconcile_gaps(store, root, slot):
     prior = [
@@ -290,32 +284,94 @@ def reconcile_gaps(store, root, slot):
         )
 
 
-def checked_handoff(blob, slot):
-    """Verify the private records that support a publication or archived issue."""
+def validate_handoff(handoff, slot=None):
+    """Verify the complete private handoff and its public projection before publication."""
     try:
-        handoff = json.loads(blob)
+        version = handoff["schema_version"]
+        if type(version) is not int or version not in (1, 2):
+            raise ValueError("unsupported handoff schema")
+        if version == 2 and handoff["publication_id"] != digest(
+            {name: value for name, value in handoff.items() if name != "publication_id"}
+        ):
+            raise ValueError("handoff identity differs")
         metadata, result, rows = handoff["metadata"], handoff["result"], handoff["forecasts"]
+        public_envelope = handoff["public"]
+        public_version = public_envelope["schema_version"]
+        if version == 2 and public_version != VERSION:
+            raise ValueError("handoff requires the current public contract")
+        public = load(canonical(public_envelope))
         issue = issue_from_row(metadata)
-        keys = {forecast_record(row, issue) for row in rows}
         state = metadata["state"]
+        if not isinstance(rows, list):
+            raise ValueError("invalid private forecast records")
+        keys = {forecast_record(row, issue) for row in rows}
         health = issue_health(state, rows)
+        issue_metadata = {
+            "location": issue.location,
+            "issue_time": time_key(issue.issue),
+            "cutoff": time_key(issue.cutoff),
+            "portfolio_version": issue.portfolio_version,
+            "state": state,
+            "health": health,
+        }
         if (
-            handoff["schema_version"] != 1
-            or metadata["schema_version"] != 1
-            or issue.issue != slot
-            or result["slot"] != time_key(slot)
+            metadata["schema_version"] != 1
+            or slot is not None
+            and issue.issue != slot
+            or result["slot"] != time_key(issue.issue)
             or state not in ("completed", "incomplete", "failed")
             or result["status"] != state
             or len(keys) != len(rows)
+            or type(result["keys"]) is not int
             or result["keys"] != len(rows)
             or result["health"] != health
             or metadata["health"] != health
             or (state == "completed" and health == "unavailable")
+            or public["mode"] != "live"
+            or public["issue"] != issue_metadata
+            or not text(result["run_id"])
+            or not CHECKSUM.fullmatch(handoff["feature_key"])
         ):
-            raise ValueError("inconsistent handoff")
-    except (KeyError, TypeError, ValueError):
-        raise ValueError("private forecast handoff failed readback verification") from None
-    return handoff, issue
+            raise ValueError("inconsistent handoff metadata")
+        projection = sorted(public["forecasts"], key=lambda row: (row["output"], row["horizon"]))
+        if canonical(projection) != canonical(project_forecasts(rows, public_version)):
+            raise ValueError("private and public forecast projections differ")
+        activity = handoff["activity"]
+        if not isinstance(activity, list):
+            raise ValueError("invalid private activity")
+        events = set()
+        for event in activity:
+            recorded = timestamp(event["recorded_at"])
+            if (
+                not text(event["event_id"])
+                or event["event_id"] in events
+                or event["run_id"] != result["run_id"]
+                or event["location"] != issue.location
+                or timestamp(event["issue"]) != issue.issue
+                or recorded < issue.issue
+                or public_version == VERSION
+                and recorded > timestamp(public["generated_at"])
+                or event["kind"] not in KINDS
+                or not isinstance(event["record"], dict)
+            ):
+                raise ValueError("invalid private activity")
+            validate_activity_payload(event["kind"], event["record"], issue.issue)
+            events.add(event["event_id"])
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("publication handoff failed validation") from exc
+    return issue
+
+
+def checked_handoff(blob, slot):
+    handoff = json.loads(blob)
+    return handoff, validate_handoff(handoff, slot)
+
+
+def publication_result(handoff):
+    result = dict(handoff["result"])
+    if handoff["schema_version"] == 2:
+        result["publication_id"] = handoff["publication_id"]
+    return result
 
 
 def verified_archive(store, issue, records):
@@ -342,8 +398,11 @@ def recover_completion(store, slot, marker):
     if data is not None:
         try:
             handoff, _ = checked_handoff(data, slot)
-            if handoff["result"] == json.loads(marker):
-                return handoff["result"]
+            result = publication_result(handoff)
+            if result == json.loads(marker) and store.get(key(slot, "public.json")) == canonical(
+                handoff["public"]
+            ):
+                return result
         except (TypeError, ValueError):
             pass
     return {
@@ -404,8 +463,6 @@ def pipeline(
             raise ValueError("capture hour does not belong to the workflow slot")
         phase = "capture_persistence"
         store.put(key(slot, "capture.json"), canonical(captured_issue))
-        phase = "feature_verification"
-        store.features(marker)
         rebuild_index(root)
         issue = Issue(
             CITY, slot, timestamp(captured_issue["issue"]["issued_at_utc"]), manifest.version
@@ -446,9 +503,10 @@ def pipeline(
             for event in reversed(activity)
             if event["kind"] == "agent" and event["record"].get("agent") == "workflow"
         )
-        public = public_snapshot(ledger, issue, records, timestamp(started))
+        phase = "publication_validation"
+        public = public_snapshot(ledger, issue, records, timestamp(started), metadata, rows)
         handoff = {
-            "schema_version": 1,
+            "schema_version": 2,
             "result": result,
             "metadata": metadata,
             "forecasts": rows,
@@ -467,6 +525,10 @@ def pipeline(
                 )
             ),
         }
+        handoff["publication_id"] = digest(handoff)
+        validate_handoff(handoff, slot)
+        phase = "feature_verification"
+        store.features(marker)
         phase = "ledger_checkpoint"
         if store.get(key(slot, "ledger.sqlite.gz")) is None:
             store.put(
@@ -494,9 +556,20 @@ def pipeline(
 
 
 def publish(store, slot, handoff):
-    result = handoff["result"]
+    validate_handoff(handoff, slot)
+    result = publication_result(handoff)
+    public = canonical(handoff["public"])
+    existing = store.get(key(slot, "public.json"))
+    marker = store.get(key(slot, "complete.json"))
+    if existing is not None and existing != public:
+        raise ValueError("published issue differs from the verified handoff")
+    if marker is not None:
+        if marker != canonical(result) or existing is None:
+            raise ValueError("published issue differs from the verified handoff")
+        return result
     store.issue(handoff)
-    store.put(key(slot, "public.json"), canonical(handoff["public"]))
+    store.put(key(slot, "public.json"), public)
+    store.issue_marker(handoff)
     store.put(key(slot, "complete.json"), canonical(result))
     return result
 

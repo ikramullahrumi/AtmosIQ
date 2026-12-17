@@ -14,8 +14,8 @@ from atmosiq.feature_store import (
     ledger_sample,
 )
 from atmosiq.ledger_checkpoint import MAX_CHECKPOINT, CheckpointError, restore_ledger
-from atmosiq.mlops import capture_bundle, key, restore_capture
-from atmosiq.publication import canonical, load
+from atmosiq.mlops import capture_bundle, key, publication_result, restore_capture, validate_handoff
+from atmosiq.publication import canonical
 from atmosiq.time import HOUR, timestamp
 
 ROOT = re.compile(r"Resources/[a-zA-Z0-9_-]{1,48}")
@@ -134,18 +134,9 @@ def recover(store, slot, root, database, hours):
 
 
 def publish_issue(handoff):
-    if handoff["schema_version"] != 1:
-        raise ValueError("unsupported hosted handoff schema")
-    public = load(canonical(handoff["public"]))
+    validate_handoff(handoff)
     metadata, rows = handoff["metadata"], handoff["forecasts"]
-    result = handoff["result"]
-    if (
-        public["issue"]["issue_time"] != metadata["issue"]
-        or metadata["issue"] != result["slot"]
-        or len(rows) != result["keys"]
-        or result["status"] != metadata["state"]
-    ):
-        raise ValueError("hosted handoff mixes issue or forecast versions")
+    result = publication_result(handoff)
     run_id = result["run_id"]
     activities = [
         {
@@ -168,20 +159,38 @@ def publish_issue(handoff):
         }
         for row in rows
     ]
-    marker = {
-        "run_id": run_id,
-        "issue_time": metadata["issue"],
-        "status": metadata["state"],
-        "health": metadata["health"],
-        "payload": canonical(result).decode(),
-    }
     groups = []
     if row_records:
         groups.append((ISSUE_ROWS, row_records))
     if activities:
         groups.append((ACTIVITY, activities))
     if metadata["state"] == "completed":
-        groups.extend(ledger_sample(metadata, rows))
+        records, _ = ledger_sample(metadata, rows)
+        groups.append(records)
+    return hosted_samples(groups)
+
+
+def publish_markers(dataset, handoff):
+    issue = validate_handoff(handoff)
+    with TemporaryDirectory() as scratch:
+        snapshot = Path(scratch) / "public.json"
+        if not dataset.get(key(issue.issue, "public.json"), snapshot) or (
+            snapshot.read_bytes() != canonical(handoff["public"])
+        ):
+            raise ValueError("verified public snapshot required before issue markers")
+    result = publication_result(handoff)
+    metadata = handoff["metadata"]
+    marker = {
+        "run_id": result["run_id"],
+        "issue_time": metadata["issue"],
+        "status": metadata["state"],
+        "health": metadata["health"],
+        "payload": canonical(result).decode(),
+    }
+    groups = []
+    if metadata["state"] == "completed":
+        _, completed = ledger_sample(metadata, handoff["forecasts"])
+        groups.append(completed)
     groups.append((ATTEMPTS, [marker]))
     return hosted_samples(groups)
 
@@ -205,7 +214,7 @@ def main(argv=None):
     recovery.add_argument("hours", type=int)
     probe = subcommands.add_parser("check")
     probe.add_argument("slot", type=timestamp)
-    for command in ("features", "issue", "smoke"):
+    for command in ("features", "issue", "issue-marker", "smoke"):
         subcommands.add_parser(command).add_argument("path", type=Path)
     args = parser.parse_args(argv)
     if args.command not in ("get", "recover") and not args.owner_confirmed:
@@ -232,11 +241,17 @@ def main(argv=None):
                 if not dataset.get(key(args.slot, "capture.json"), data):
                     raise ValueError("verified capture is required for the hosted smoke test")
                 marker = restore_capture(root, args.slot, json.loads(data.read_bytes()))
-                hosted_feature_smoke(marker)
+                handoff = None
                 if dataset.get(key(args.slot, "handoff.json"), data):
-                    publish_issue(json.loads(data.read_bytes()))
+                    handoff = json.loads(data.read_bytes())
+                    validate_handoff(handoff, args.slot)
+                hosted_feature_smoke(marker)
+                if handoff is not None:
+                    publish_issue(handoff)
         elif args.command == "issue":
             publish_issue(json.loads(args.path.read_bytes()))
+        elif args.command == "issue-marker":
+            publish_markers(dataset, json.loads(args.path.read_bytes()))
     except CheckpointError as exc:
         parser.exit(1, f"ledger_checkpoint:{exc.reason}\n")
     except Exception as exc:

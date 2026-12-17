@@ -4,11 +4,13 @@ from datetime import timedelta
 import pytest
 from test_operational import HOUR_UTC, clock_after, fixture_fetch
 
+from atmosiq.dashboard_data import live_snapshot
 from atmosiq.ingestion import operational
 from atmosiq.ledger import Ledger
-from atmosiq.mlops import key, pipeline
-from atmosiq.pipeline_store import recover
-from atmosiq.publication import UNITS, canonical, load
+from atmosiq.mlops import key, pipeline, publish
+from atmosiq.pipeline_store import publish_issue, publish_markers, recover
+from atmosiq.publication import UNITS, canonical, digest, load
+from atmosiq.time import timestamp
 
 
 class Store:
@@ -16,6 +18,7 @@ class Store:
         self.files = {}
         self.features_published = 0
         self.issues = []
+        self.markers = []
         self.reject = False
 
     def pull(self, slot, root, ledger):
@@ -43,18 +46,23 @@ class Store:
             raise RuntimeError("fixture hosted publication failed")
         self.issues.append(handoff)
 
+    def issue_marker(self, handoff):
+        slot = timestamp(handoff["result"]["slot"])
+        assert self.files[key(slot, "public.json")] == canonical(handoff["public"])
+        self.markers.append(handoff.get("publication_id"))
+
+
+def collect_fixture(root, scheduled):
+    return operational.collect_hour(root, scheduled=scheduled, clock=clock_after(scheduled))
+
 
 @pytest.fixture
 def collector(monkeypatch):
     monkeypatch.setattr(operational, "fetch_hourly", fixture_fetch)
-
-    def collect(root, scheduled):
-        return operational.collect_hour(root, scheduled=scheduled, clock=clock_after(scheduled))
-
-    return collect
+    return collect_fixture
 
 
-def test_verified_hour_duplicate_recovery_and_public_readback(tmp_path, collector):
+def test_verified_hour_duplicate_recovery_and_public_readback(tmp_path, collector, monkeypatch):
     store = Store()
     first = tmp_path / "first"
     slot = HOUR_UTC
@@ -63,7 +71,12 @@ def test_verified_hour_duplicate_recovery_and_public_readback(tmp_path, collecto
     assert result["status"] == "completed"
     assert result["health"] == "degraded" and result["keys"] == 192
     assert len(store.issues) == store.features_published == 1
+    assert store.markers == [result["publication_id"]]
     published = load(store.files[key(slot, "public.json")])
+    snapshot = tmp_path / "dashboard.json"
+    snapshot.write_bytes(store.files[key(slot, "public.json")])
+    monkeypatch.setenv("ATMOSIQ_SNAPSHOT", str(snapshot))
+    assert live_snapshot() == published
     assert len(published["forecasts"]) == 192
     assert len(published["current"]) == 8
     assert {item["kind"] for item in published["activity"]} >= {"agent", "report"}
@@ -105,6 +118,7 @@ def test_hosted_interruption_resumes_same_handoff(tmp_path, collector):
         pipeline(store, tmp_path / "broken", slot, now=now, collect=collector, fallback=UNITS)
     assert key(slot, "handoff.json") in store.files
     assert key(slot, "complete.json") not in store.files
+    assert store.markers == []
     store.reject = False
     result = pipeline(
         store,
@@ -132,6 +146,173 @@ def test_marker_without_complete_durable_forecasts_is_unavailable(tmp_path, coll
     assert (result["status"], result["health"], result["keys"]) == ("unavailable", "unavailable", 0)
     assert result["reason"] == "completion_without_verified_forecasts"
     assert len(store.issues) == 1
+
+
+@pytest.fixture(scope="module")
+def published_files(tmp_path_factory):
+    store, slot = Store(), HOUR_UTC
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(operational, "fetch_hourly", fixture_fetch)
+        pipeline(
+            store,
+            tmp_path_factory.mktemp("publication"),
+            slot,
+            now=slot,
+            collect=collect_fixture,
+            fallback=UNITS,
+        )
+    return store.files
+
+
+@pytest.fixture
+def published_issue(published_files):
+    store, slot = Store(), HOUR_UTC
+    store.files.update(published_files)
+    handoff = json.loads(store.files[key(slot, "handoff.json")])
+    store.issues.append(json.loads(canonical(handoff)))
+    store.markers.append(handoff["publication_id"])
+    return store, slot, handoff
+
+
+def seal_handoff(handoff):
+    handoff.pop("publication_id", None)
+    handoff["public"]["sha256"] = digest(handoff["public"]["content"])
+    handoff["publication_id"] = digest(handoff)
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "mismatch",
+        "probability",
+        "precipitation",
+        "duplicate",
+        "cross_issue",
+        "activity",
+        "empty_alert",
+        "incomplete_alert",
+        "future_activity",
+        "missing",
+    ],
+)
+def test_invalid_publication_is_rejected_before_any_write(published_issue, monkeypatch, defect):
+    prior, slot, handoff = published_issue
+    public = handoff["public"]["content"]
+    rain = next(row for row in public["forecasts"] if row["output"] == "rain_probability")
+    if defect == "mismatch":
+        private = next(row for row in handoff["forecasts"] if row["output"] == "rain_probability")
+        rain["value"], private["value"] = 0.2, 0.8
+    elif defect == "probability":
+        rain["value"] = 1.5
+    elif defect == "precipitation":
+        next(row for row in public["forecasts"] if row["output"] == "precipitation")["value"] = -1
+    elif defect == "duplicate":
+        public["forecasts"].append(rain.copy())
+    elif defect == "cross_issue":
+        rain["issue_time"] = (slot + timedelta(hours=1)).isoformat()
+    elif defect == "activity":
+        public["activity"][0]["record"] = {}
+    elif defect in ("empty_alert", "incomplete_alert"):
+        event = public["activity"][0]
+        event["kind"] = "alert"
+        event["record"] = {} if defect == "empty_alert" else {"title": "Incomplete alert"}
+    elif defect == "future_activity":
+        public["activity"][0]["recorded_at"] = (slot + timedelta(days=100)).isoformat()
+    else:
+        public["forecasts"].pop()
+    seal_handoff(handoff)
+    untouched = dict(prior.files)
+    attempt = Store()
+    monkeypatch.setattr(
+        "atmosiq.pipeline_store.hosted_samples",
+        lambda *_: pytest.fail("invalid handoff reached the hosted writer"),
+    )
+    with pytest.raises(ValueError, match="handoff failed validation"):
+        publish_issue(handoff)
+    with pytest.raises(ValueError, match="handoff failed validation"):
+        publish(attempt, slot, handoff)
+    with pytest.raises(ValueError, match="handoff failed validation"):
+        publish(prior, slot, handoff)
+    assert attempt.files == {} and attempt.issues == attempt.markers == []
+    assert prior.files == untouched and len(prior.issues) == 1
+
+
+@pytest.mark.parametrize("artifact", ["public.json", "complete.json"])
+def test_publication_recovers_after_interrupted_durable_write(
+    published_issue, tmp_path, monkeypatch, artifact
+):
+    prior, slot, handoff = published_issue
+    handoff_slot = slot
+    attempt = Store()
+    identity = key(slot, "handoff.json")
+    attempt.put(identity, canonical(handoff))
+    actual_put = attempt.put
+
+    def interrupted(identity, data):
+        if identity == key(handoff_slot, artifact):
+            raise RuntimeError("fixture interrupted write")
+        actual_put(identity, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(attempt, "put", interrupted)
+        with pytest.raises(RuntimeError, match="fixture interrupted"):
+            pipeline(attempt, tmp_path / "interrupted", slot, now=slot)
+    assert key(slot, "complete.json") not in attempt.files
+    assert (key(slot, "public.json") in attempt.files) == (artifact == "complete.json")
+    assert len(attempt.markers) == int(artifact == "complete.json")
+    result = pipeline(attempt, tmp_path / "retry", slot, now=slot)
+    assert result["keys"] == 192 and result["health"] == "degraded"
+    assert result["publication_id"] == handoff["publication_id"]
+    assert attempt.files == {
+        key(slot, name): prior.files[key(slot, name)]
+        for name in ("handoff.json", "public.json", "complete.json")
+    }
+    assert len(attempt.issues) == 2
+    assert publish(attempt, slot, handoff) == result
+    assert len(attempt.issues) == 2
+    assert set(attempt.markers) == {result["publication_id"]}
+    assert len(attempt.markers) == 1 + int(artifact == "complete.json")
+
+
+def test_partial_publication_preserves_missing_keys_and_values(tmp_path, collector):
+    store, slot = Store(), HOUR_UTC
+    result = pipeline(store, tmp_path / "partial", slot, now=slot, collect=collector)
+    content = load(store.files[key(slot, "public.json")])
+    assert result["status"] == "incomplete" and result["health"] == "unavailable"
+    assert len(content["forecasts"]) == result["keys"]
+    assert any(row["value"] is None for row in content["forecasts"])
+    assert pipeline(store, tmp_path / "retry", slot, now=slot) == result
+
+
+def test_publication_identity_rejects_changes_and_completion_checks_public_object(
+    published_issue, tmp_path
+):
+    store, slot, handoff = published_issue
+    handoff["feature_key"] = "0" * 64
+    with pytest.raises(ValueError, match="handoff failed validation"):
+        publish(store, slot, handoff)
+    del store.files[key(slot, "public.json")]
+    result = pipeline(store, tmp_path / "missing-public", slot, now=slot)
+    assert result["status"] == "unavailable"
+    assert len(store.issues) == 1
+
+
+def test_hosted_issue_markers_require_verified_public_readback(published_issue, monkeypatch):
+    _, slot, handoff = published_issue
+    batches = []
+    monkeypatch.setattr(
+        "atmosiq.pipeline_store.hosted_samples",
+        lambda groups: batches.extend(group.name for group, _ in groups),
+    )
+    store = Store()
+    publish_issue(handoff)
+    assert "lahore_operational_issues" not in batches
+    with pytest.raises(ValueError, match="public snapshot required"):
+        publish_markers(store, handoff)
+    assert "lahore_operational_issues" not in batches
+    store.put(key(slot, "public.json"), canonical(handoff["public"]))
+    publish_markers(store, handoff)
+    assert batches[-1] == "lahore_operational_issues"
 
 
 def test_missed_acquisition_and_provider_failure(tmp_path):
