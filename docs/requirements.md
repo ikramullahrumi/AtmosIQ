@@ -162,9 +162,17 @@ The recovery and retention change was integrated into `develop` in [PR #47](http
 
 ## Operational cohort identity evidence
 
-Issue [#50](https://github.com/ikramullahrumi/AtmosIQ/issues/50) adds offline acceptance evidence for operational cohort identity. Integration and hosted qualification remain separate.
+[PR #51](https://github.com/ikramullahrumi/AtmosIQ/pull/51) integrated operational cohort identity validation at `2da94bfcf6250cbcf0ab3dc214f624dba8ff8fad`. All four native post-merge jobs passed. [Post-merge CI](https://github.com/ikramullahrumi/AtmosIQ/actions/runs/50048327021)
 
-| Requirement | Local acceptance evidence | Outstanding acceptance evidence |
+| Requirement | Integrated evidence | Outstanding acceptance evidence |
 | --- | --- | --- |
-| R02, R08, R33 | Each forecast key uses one UTC origin, output and horizon. Equivalent timestamps cannot inflate per-partition coverage or qualify a sparse cohort. Fixtures retain expected UTC window boundaries and valid-time alignment. | Exact-commit integration CI and representative prospective cohorts. |
+| R02, R08, R33 | Each forecast key uses one UTC origin, output and horizon. Equivalent timestamps cannot inflate per-partition coverage or qualify a sparse cohort. Fixtures retain expected UTC window boundaries and valid-time alignment. | Representative prospective cohorts and hosted qualification. |
 | R10, R13, R37 | Malformed cohorts stop before adapter invocation or decision publication. Valid cohorts retain cutoff and target-maturity guards, masked comparison targets, and paired support on canonical keys. | Operational model and provider compatibility, hosted registry verification and authorized training. |
+
+## Operational efficiency and health evidence
+
+| Requirement | Offline acceptance evidence | Outstanding acceptance evidence |
+| --- | --- | --- |
+| R16, R35, R40 | The 31-day checkpoint fixture preserved the latest healthy 192-key issue and archive references through retention and restore. Rejected restoration preserved the existing ledger. | Account-side storage limits, sustained growth, and cross-runner recovery. |
+| R05, R17, R23, R24 | Routine publication uses one upsert per feature group with exact readback. Explicit smoke mode retains the duplicate-write probe. Retries verify the same publication identity before completion. | Protected Hopsworks readback and measured hosted request volume. |
+| R06, R20, R22, R26, R40 | Execution reports acquisition, forecast and publication health separately. Drift-triggered dispatch checks fresh, healthy, verified same-issue evidence. The dashboard presents the verified issue separately from workflow diagnostics. | Protected runtime verification, compatible operational models, and prospective drift validation. |

@@ -183,7 +183,8 @@ def test_feature_store_schema_keys_and_optional_hosted_credentials(monkeypatch):
         hosted_smoke([], [])
 
 
-def test_feature_store_smoke_uses_offline_upserts_and_point_in_time_readback():
+@pytest.mark.parametrize(("verify_repeat", "writes"), [(False, 1), (True, 2)])
+def test_feature_store_uses_verified_upserts_and_point_in_time_readback(verify_repeat, writes):
     class Frame:
         def __init__(self, rows):
             self.rows = rows
@@ -214,10 +215,13 @@ def test_feature_store_smoke_uses_offline_upserts_and_point_in_time_readback():
 
         def read(self, *, start_time, end_time):
             assert start_time < end_time
-            return Frame([
-                row for row in (*self.rows.values(), *self.outside)
-                if start_time <= row["issued_at"] < end_time
-            ])
+            return Frame(
+                [
+                    row
+                    for row in (*self.rows.values(), *self.outside)
+                    if start_time <= row["issued_at"] < end_time
+                ]
+            )
 
     store = Store()
     row = feature_record(feature_row([], ISSUE, ISSUE))
@@ -228,9 +232,10 @@ def test_feature_store_smoke_uses_offline_upserts_and_point_in_time_readback():
         FEATURES,
         [row, row],
         lambda rows, columns: Frame(rows),
+        verify_repeat=verify_repeat,
     )
-    assert result["sample_keys"] == 1 and result["verified_upserts"] == 2
-    assert store.writes == 2
+    assert result["sample_keys"] == 1 and result["verified_upserts"] == writes
+    assert store.writes == writes
     assert store.read(start_time=ISSUE - HOUR, end_time=ISSUE).rows == store.outside
     assert len(store.read(start_time=ISSUE, end_time=ISSUE + HOUR).rows) == 1
     store.outside = checked_rows(FEATURES, [row])

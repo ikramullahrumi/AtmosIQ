@@ -105,12 +105,36 @@ jobs:
                 args+=(--packages artifacts/staged-candidates/models)
                 args+=(--comparison artifacts/staged-candidates/comparison)
               fi
+              operation_exit=0
               .forecast/bin/python -m atmosiq.mlops --slot "$slot" --work artifacts/operation \
-                --sdk-python .store/bin/python --dataset "$PIPELINE_DATASET" --owner-confirmed "${args[@]}"
-              if [ "$DRIFT_ENABLED" = true ]; then
+                --sdk-python .store/bin/python --dataset "$PIPELINE_DATASET" --owner-confirmed "${args[@]}" \
+                || operation_exit=$?
+              outcome=artifacts/operation/outcome.json
+              if [ -f "$outcome" ]; then
+                { echo '### Hourly operation'; echo; echo '```json'; cat "$outcome"; echo; echo '```'; } \
+                  >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo 'Hourly operation stopped before a data outcome was recorded.' >> "$GITHUB_STEP_SUMMARY"
+              fi
+              if [ "$operation_exit" -ne 0 ]; then exit "$operation_exit"; fi
+              if [ "$DRIFT_ENABLED" = true ] && [ -f "$outcome" ] && .forecast/bin/python - "$outcome" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          outcome = json.loads(Path(sys.argv[1]).read_bytes())
+          sys.exit(not (
+              outcome["publication"] == "verified"
+              and outcome["forecast"] == "healthy"
+              and outcome["freshness"] == "fresh"
+          ))
+          PY
+              then
                 .forecast/bin/python -m atmosiq.training_job --slot "$slot" --trigger drift \
                   --sdk-python .store/bin/python --dataset "$PIPELINE_DATASET" \
                   --plan-name "$DATASET_PLAN" --work artifacts/operation --owner-confirmed
+              elif [ "$DRIFT_ENABLED" = true ]; then
+                echo 'Drift request evaluation skipped. A verified healthy issue is required.' >> "$GITHUB_STEP_SUMMARY"
               fi
               ;;
             daily|drift)
@@ -136,6 +160,7 @@ jobs:
           name: operation-diagnostics
           path: |
             artifacts/operation/failure.json
+            artifacts/operation/outcome.json
             artifacts/operation/training.json
             artifacts/operation/registry.json
           if-no-files-found: ignore

@@ -70,7 +70,12 @@ or invalid private rows yields an unavailable result. Closed SQLite pages can
 be reused without reducing the uncompressed file size. Hosted storage growth
 and recovery under the protected owner configuration still need verification.
 
-The hosted writer verifies each exact upload using a download. Hopsworks
+Routine upserts write each applicable feature group once and verify the exact
+keys and values from a fresh connection. Explicit smoke tests repeat the
+upsert to probe idempotency. Replay preserves the publication identity. A
+retry without verified completion rechecks the feature groups and reuses the
+already verified public object if available. A completed replay is read-only.
+The hosted writer verifies each exact file upload using a download. Hopsworks
 feature-group writes still require a live readback test on the intended
 project. The scoped smoke reads one previously retained, verified capture
 and its matching handoff when available. The manual registry task downloads a
@@ -93,11 +98,36 @@ capture and activity growth, API quotas and storage retention before enabling
 schedules. A late trigger is recorded as missed if recovery does not prove an
 original capture.
 
+### Hourly outcome
+
+The workflow summary and `outcome.json` report execution, acquisition,
+forecast health, freshness and publication separately. They include the slot,
+phase, forecast key count, expected coverage of 192 keys and publication ID
+when available. The status of an individual run can differ from the latest
+verified dashboard snapshot.
+
+| Dimension | States |
+| --- | --- |
+| Execution | Completed or failed. A run can successfully record a missed slot or publish a validated partial issue. |
+| Acquisition | Verified, missed, incomplete or not verified when processing stops before the capture can be checked. |
+| Forecast | Healthy, degraded (including provider fallback), or unavailable. Unavailable includes partial forecasts with usable data below the required coverage. |
+| Freshness | Fresh or stale as of the run, based on the verified cutoff and the two-hour window. Older replay records without a recorded cutoff report unknown. |
+| Publication | Verified after completion readback, failed during a publication attempt, incomplete when an existing completion cannot be independently verified, or not attempted. |
+
+The ledger retains forecast health and records verified acquisition on new
+forecast activity. The dashboard displays these from the validated snapshot
+and identifies that snapshot's issue. Workflow diagnostics describe missed or
+failed attempts separately. A failed attempt preserves the previous healthy
+snapshot. Operational health alone does not establish scientific eligibility.
+
 ## Training and promotion
 
 Daily runs evaluate a digest-bound operational plan and cohort if supplied.
-Drift runs read retained breach evidence and the corresponding request from
-the same handoff. Near-term repeated requests are deduplicated by ID and
+Drift-triggered training dispatch requires a fresh healthy issue, verified
+completion and public readback, and a recorded breach and matching request
+from that issue's private handoff. Future, stale, degraded, mismatched and
+unverified issues are ineligible for drift-triggered training. Drift detection
+and diagnostic activity remain available. Repeated requests are deduplicated by ID and
 reference with a 24-hour cooldown. Insufficient compatible sources, mature
 labels, paired baseline coverage or required history produce a recorded
 skip. The plan declares fit, calibration, selection and comparison intervals.
@@ -133,3 +163,13 @@ hosted recovery on an outage beyond the pilot artifact window. A07 gains
 platform locks and retains clean-environment evidence separately from remote
 CI status. T02 remains externally constrained pending owner-approved
 Hopsworks readback. Scientific findings retain their existing status.
+
+The offline checkpoint sizing fixture simulated 744 hourly issues, with 192
+forecast rows per issue. After retention the last sample kept 37,440 local
+forecast rows and 549 verified archive references. It restored all 192 latest
+healthy keys and retained the original database after rejecting a corrupt
+checkpoint. Its final checkpoint was 69.36 MB raw and 2.61 MB compressed.
+Offline compaction reduced the copy to 30.83 MB raw and 1.05 MB compressed.
+The hourly workflow keeps the existing checkpoint path. Use the measurements
+to size a bounded pilot and verify sustained growth, account limits and
+cross-runner recovery with the owner before enabling schedules.

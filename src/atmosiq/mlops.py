@@ -11,7 +11,7 @@ from pathlib import Path
 
 from atmosiq.domain import CITY
 from atmosiq.feature_store import feature_record
-from atmosiq.forecast import Issue, forecast, time_key
+from atmosiq.forecast import ISSUE_KEYS, Issue, forecast, time_key
 from atmosiq.ingestion.capture_index import SLOT_FORMAT, rebuild_index
 from atmosiq.ingestion.operational import LIVE_SOURCES, collect_hour, read_issue
 from atmosiq.ingestion.storage import write_snapshot
@@ -45,6 +45,7 @@ PUBLIC_FIELDS = {
     "agent": (
         "agent",
         "status",
+        "acquisition",
         "health",
         "freshness",
         "duration_ms",
@@ -325,6 +326,9 @@ def validate_handoff(handoff, slot=None):
             or type(result["keys"]) is not int
             or result["keys"] != len(rows)
             or result["health"] != health
+            or ("acquisition" in result and result["acquisition"] != "verified")
+            or ("cutoff" in result and result["cutoff"] != time_key(issue.cutoff))
+            or "publication" in result
             or metadata["health"] != health
             or (state == "completed" and health == "unavailable")
             or public["mode"] != "live"
@@ -371,6 +375,8 @@ def publication_result(handoff):
     result = dict(handoff["result"])
     if handoff["schema_version"] == 2:
         result["publication_id"] = handoff["publication_id"]
+    if result.get("acquisition") == "verified":
+        result["publication"] = "verified"
     return result
 
 
@@ -393,16 +399,19 @@ def verified_archive(store, issue, records):
     return None
 
 
+def completion_matches(store, slot, handoff, marker):
+    return publication_result(handoff) == json.loads(marker) and store.get(
+        key(slot, "public.json")
+    ) == canonical(handoff["public"])
+
+
 def recover_completion(store, slot, marker):
     data = store.get(archive_reference(slot))
     if data is not None:
         try:
             handoff, _ = checked_handoff(data, slot)
-            result = publication_result(handoff)
-            if result == json.loads(marker) and store.get(key(slot, "public.json")) == canonical(
-                handoff["public"]
-            ):
-                return result
+            if completion_matches(store, slot, handoff, marker):
+                return publication_result(handoff)
         except (TypeError, ValueError):
             pass
     return {
@@ -439,13 +448,58 @@ def pipeline(
     manifest = routing()
     root, database = work / "captures", work / "ledger.sqlite"
     phase = "recovery"
+    outcome = {
+        "schema_version": 1,
+        "slot": time_key(slot),
+        "execution": "completed",
+        "acquisition": "not_verified",
+        "forecast": "unavailable",
+        "freshness": "unknown",
+        "publication": "not_attempted",
+        "expected_keys": len(ISSUE_KEYS),
+        "forecast_keys": 0,
+        "replayed": False,
+    }
+
+    def finish(result, publication="not_attempted", *, replayed=False):
+        outcome.update(
+            phase=phase,
+            status=result["status"],
+            forecast=result.get("health", "unavailable"),
+            forecast_keys=result.get("keys", 0),
+            publication=publication,
+            replayed=replayed,
+        )
+        if "publication_id" in result:
+            outcome["publication_id"] = result["publication_id"]
+        if "cutoff" in result:
+            outcome["freshness"] = (
+                "stale" if now - timestamp(result["cutoff"]) > 2 * HOUR else "fresh"
+            )
+        if "reason" in result:
+            outcome["reason"] = result["reason"]
+        if publication == "incomplete":
+            outcome["execution"] = "failed"
+        write_snapshot(work / "outcome.json", outcome)
+        return result
+
     try:
         if (data := store.get(key(slot, "complete.json"))) is not None:
-            return recover_completion(store, slot, data)
+            result = recover_completion(store, slot, data)
+            if result["status"] == "unavailable":
+                return finish(result, "incomplete", replayed=True)
+            outcome["acquisition"] = "verified"
+            return finish(result, "verified", replayed=True)
         if (data := store.get(archive_reference(slot))) is not None:
             phase = "publication"
             handoff, _ = checked_handoff(data, slot)
-            return publish(store, slot, handoff)
+            outcome.update(
+                acquisition="verified",
+                forecast=handoff["result"]["health"],
+                forecast_keys=handoff["result"]["keys"],
+                publication="incomplete",
+            )
+            return finish(publish(store, slot, handoff), "verified", replayed=True)
         store.pull(slot, root, database)
         ledger = Ledger(database)
         reconcile_gaps(store, root, slot)
@@ -454,13 +508,15 @@ def pipeline(
         if not marker.exists():
             if utc_hour(now) != slot:
                 result = {"status": "missed_acquisition", "slot": time_key(slot)}
+                outcome["acquisition"] = "missed"
                 store.put(key(slot, "missed.json"), canonical(result))
-                return result
+                return finish(result)
             if collect(root, scheduled=slot)["status"] != "complete":
                 raise RuntimeError("collector did not produce a complete issue")
         captured_issue = capture_bundle(marker)
         if timestamp(captured_issue["issue"]["issue_hour_utc"]) != slot:
             raise ValueError("capture hour does not belong to the workflow slot")
+        outcome["acquisition"] = "verified"
         phase = "capture_persistence"
         store.put(key(slot, "capture.json"), canonical(captured_issue))
         rebuild_index(root)
@@ -469,6 +525,7 @@ def pipeline(
         )
         records = local_captures(root)
         if not captured(issue, records):
+            outcome["acquisition"] = "incomplete"
             raise ValueError("capture does not carry verified origin and horizon coverage")
         approved = max(now, issue.cutoff)
         phase = "model_loading"
@@ -485,6 +542,7 @@ def pipeline(
         if state.forecast_ref is None:
             raise RuntimeError("forecast agent did not persist an issue")
         metadata, rows = ledger.read(issue)
+        outcome.update(forecast=metadata["health"], forecast_keys=len(rows))
         result = {
             "status": metadata["state"],
             "health": metadata["health"],
@@ -492,6 +550,8 @@ def pipeline(
             "agent_status": state.status,
             "keys": len(rows),
             "run_id": state.run_id,
+            "acquisition": "verified",
+            "cutoff": time_key(issue.cutoff),
         }
         activity = [
             event
@@ -504,6 +564,7 @@ def pipeline(
             if event["kind"] == "agent" and event["record"].get("agent") == "workflow"
         )
         phase = "publication_validation"
+        outcome["publication"] = "incomplete"
         public = public_snapshot(ledger, issue, records, timestamp(started), metadata, rows)
         handoff = {
             "schema_version": 2,
@@ -542,16 +603,26 @@ def pipeline(
             )
         store.put(key(slot, "handoff.json"), canonical(handoff))
         phase = "publication"
-        return publish(store, slot, handoff)
+        return finish(publish(store, slot, handoff), "verified")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         # This record is local diagnostics when the hosted service itself is unavailable.
         failure = {"slot": time_key(slot), "status": "processing_failed", "phase": phase}
         if isinstance(exc, CheckpointError):
             failure["reason"] = exc.reason
+        if phase == "acquisition" and outcome["acquisition"] == "not_verified":
+            outcome["acquisition"] = "incomplete"
+        if outcome["publication"] == "incomplete" or (
+            phase == "publication" and outcome["publication"] != "verified"
+        ):
+            outcome["publication"] = "failed"
+        outcome.update(
+            failure, execution="failed", reason=failure.get("reason", type(exc).__name__)
+        )
         write_snapshot(
             work / "failure.json",
             failure,
         )
+        write_snapshot(work / "outcome.json", outcome)
         raise
 
 
@@ -568,7 +639,8 @@ def publish(store, slot, handoff):
             raise ValueError("published issue differs from the verified handoff")
         return result
     store.issue(handoff)
-    store.put(key(slot, "public.json"), public)
+    if existing is None:
+        store.put(key(slot, "public.json"), public)
     store.issue_marker(handoff)
     store.put(key(slot, "complete.json"), canonical(result))
     return result
@@ -626,4 +698,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

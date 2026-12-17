@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from atmosiq.ingestion.storage import write_snapshot
-from atmosiq.mlops import Worker, key
+from atmosiq.mlops import Worker, checked_handoff, completion_matches, key
 from atmosiq.publication import canonical, digest
 from atmosiq.time import HOUR, timestamp, utc_hour
 from atmosiq.training import decision, drift_request
@@ -43,6 +43,27 @@ def request_from(handoff):
     return None
 
 
+def verified_drift_request(store, slot, as_of):
+    data = store.get(key(slot, "handoff.json"))
+    marker = store.get(key(slot, "complete.json"))
+    if data is None or marker is None:
+        return None, "drift_publication_unverified"
+    try:
+        handoff, issue = checked_handoff(data, slot)
+        if handoff["schema_version"] != 2 or not completion_matches(store, slot, handoff, marker):
+            return None, "drift_publication_unverified"
+    except (TypeError, ValueError):
+        return None, "drift_publication_unverified"
+    if issue.cutoff > as_of or timestamp(handoff["public"]["content"]["generated_at"]) > as_of:
+        return None, "drift_issue_in_future"
+    if as_of - issue.cutoff > 2 * HOUR:
+        return None, "drift_issue_stale"
+    if handoff["result"]["health"] != "healthy":
+        return None, "drift_forecast_ineligible"
+    request = request_from(handoff)
+    return request, "drift_evidence_missing" if request is None else None
+
+
 def run(store, slot, as_of, trigger, plan_name, adapter=None):
     if slot != utc_hour(slot) or slot > utc_hour(as_of) or trigger not in ("daily", "drift"):
         raise ValueError("invalid workflow trigger or slot")
@@ -51,8 +72,8 @@ def run(store, slot, as_of, trigger, plan_name, adapter=None):
         return json.loads(found)
     request, reason = None, None
     if trigger == "drift":
-        if data := store.get(key(slot, "handoff.json")):
-            request = request_from(json.loads(data))
+        request, reason = verified_drift_request(store, slot, as_of)
+    if trigger == "drift" and request is not None:
         previous = [
             json.loads(row)
             for n in range(1, 25)

@@ -239,6 +239,7 @@ class Agents:
         ref = event_id("issue", issue.key)
         summary = {
             "status": metadata["state"],
+            "acquisition": "verified",
             "forecast_ref": ref,
             "health": metadata["health"],
             "freshness": "stale" if stale else "fresh",

@@ -271,7 +271,7 @@ def test_feature_schema_point_in_time_and_fresh_readback():
         fresh_store=lambda: FeatureStore(backend.tables),
     )
     assert evidence["sample_keys"] == 2
-    assert backend.tables[store.CAPTURES.name].upserts == 2
+    assert backend.tables[store.CAPTURES.name].upserts == evidence["verified_upserts"] == 1
     point = store.read_at_cutoff(
         backend, store.CAPTURES, start=ORIGIN, end=ORIGIN + 2 * HOUR, cutoff=issue.cutoff
     )
