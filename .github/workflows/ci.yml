@@ -11,15 +11,56 @@ permissions:
 
 jobs:
   lint-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            lock: linux
+            python: .venv/bin/python
+          - runner: windows-latest
+            lock: windows
+            python: .venv/Scripts/python.exe
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - run: python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.15.0+cpu'
-      - run: python -m pip install '.[dev,forecast,forest,lstm,explain,agents]'
-      - run: python -m ruff check .
-      - run: python -m pytest
+      - name: Install the forecasting and dashboard locks
+        run: |
+          python -m venv .venv
+          ${{ matrix.python }} -m pip install --require-hashes -r requirements/forecast-${{ matrix.lock }}.txt -r requirements/dashboard-${{ matrix.lock }}.txt
+          ${{ matrix.python }} -m pip install --no-build-isolation --no-deps -e .
+          ${{ matrix.python }} -m pip check
+      - run: ${{ matrix.python }} -m ruff check .
+      - run: ${{ matrix.python }} -m pytest
+  store-lock:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            lock: linux
+            python: .sdk/bin/python
+          - runner: windows-latest
+            lock: windows
+            python: .sdk/Scripts/python.exe
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install the isolated store lock and check the worker
+        run: |
+          python -m venv .sdk
+          ${{ matrix.python }} -m pip install --require-hashes -r requirements/store-${{ matrix.lock }}.txt
+          ${{ matrix.python }} -m pip install --no-build-isolation --no-deps -e .
+          ${{ matrix.python }} -m pip check
+          ${{ matrix.python }} -m atmosiq.pipeline_store --help
+          ${{ matrix.python }} -m pytest tests/unit/test_pipeline_store.py

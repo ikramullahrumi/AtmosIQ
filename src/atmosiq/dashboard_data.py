@@ -1,13 +1,21 @@
 """Bounded loading and clearly labeled fixtures for the intelligence dashboard."""
 
+import logging
 import os
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlsplit
-from urllib.request import urlopen
+from threading import Lock
+from time import monotonic
 
 from atmosiq.publication import LIMIT, UNITS, load, validate
+from atmosiq.snapshot_transport import read_https
+from atmosiq.time import timestamp
 
+DEFAULT_CACHE_SECONDS = 30
+REFRESH_COOLDOWN = 1
+CLOCK_SKEW = timedelta(minutes=5)
+LOGGER = logging.getLogger(__name__)
 LABELS = {
     "us_aqi": "US AQI",
     "temperature_2m": "Temperature",
@@ -28,24 +36,113 @@ def read_bounded(path, limit):
     return data
 
 
-def live_snapshot():
-    source = os.getenv("ATMOSIQ_SNAPSHOT", "")
+def live_snapshot(source=None):
+    if source is None:
+        source = os.getenv("ATMOSIQ_SNAPSHOT", "")
     if not source:
         raise FileNotFoundError("snapshot source is not configured")
     if source.startswith("https://"):
-        location = urlsplit(source)
-        if not location.hostname or location.username or location.password:
-            raise ValueError("invalid snapshot location")
-        with urlopen(source, timeout=5) as response:
-            if urlsplit(response.geturl()).scheme != "https":
-                raise ValueError("snapshot requires HTTPS")
-            data = response.read(LIMIT + 1)
+        data = read_https(source)
     else:
         data = read_bounded(source, LIMIT)
     content = load(data)
     if content["mode"] != "live":
         raise ValueError("live source supplied a demonstration snapshot")
+    latest = datetime.now(UTC) + CLOCK_SKEW
+    if timestamp(content["generated_at"]) > latest or any(
+        timestamp(event["recorded_at"]) > latest for event in content["activity"]
+    ):
+        raise ValueError("future publication or activity")
     return content
+
+
+def cache_lifetime():
+    try:
+        seconds = int(os.getenv("ATMOSIQ_SNAPSHOT_CACHE_SECONDS", DEFAULT_CACHE_SECONDS))
+    except ValueError:
+        return DEFAULT_CACHE_SECONDS
+    return max(1, min(300, seconds))
+
+
+@dataclass(frozen=True)
+class SnapshotReading:
+    content: dict | None
+    attempted_at: datetime
+    last_success_at: datetime | None
+    retrieved_at: datetime | None
+    cached: bool = False
+    error: str | None = None
+    incomplete_issue: str | None = None
+    incomplete_count: int | None = None
+
+
+class SnapshotReader:
+    """Keep one verified complete publication and coalesce hosted requests."""
+
+    def __init__(self, source, lifetime, *, loader=live_snapshot, clock=monotonic):
+        self.source = source
+        self.lifetime = lifetime
+        self.loader = loader
+        self.clock = clock
+        self.lock = Lock()
+        self.finished = None
+        self.result = None
+        self.complete = None
+        self.complete_at = None
+        self.last_success = None
+
+    def read(self, *, refresh=False):
+        requested = self.clock()
+        with self.lock:
+            if self.finished is not None and self.source.startswith("https://"):
+                interval = REFRESH_COOLDOWN if refresh else self.lifetime
+                if requested - self.finished < interval:
+                    return replace(self.result, cached=self.result.content is not None)
+            attempted = datetime.now(UTC)
+            try:
+                content = self.loader(self.source)
+            except TimeoutError:
+                result = self.failure(attempted, "deadline")
+            except OSError:
+                result = self.failure(attempted, "unreachable")
+            except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+                result = self.failure(attempted, "invalid")
+            else:
+                result = self.accept(content, attempted)
+            self.finished = self.clock()
+            self.result = result
+            return result
+
+    def failure(self, attempted, error):
+        LOGGER.warning("Live snapshot refresh failed (%s)", error)
+        return SnapshotReading(
+            self.complete,
+            attempted,
+            self.last_success,
+            self.complete_at,
+            cached=self.complete is not None,
+            error=error,
+        )
+
+    def accept(self, content, attempted):
+        retrieved = datetime.now(UTC)
+        self.last_success = retrieved
+        issue = content["issue"]
+        if issue and issue["state"] == "completed":
+            self.complete, self.complete_at = content, retrieved
+            return SnapshotReading(content, attempted, retrieved, retrieved)
+        if self.complete is None and issue:
+            return SnapshotReading(content, attempted, retrieved, retrieved)
+        available = sum(row["value"] is not None for row in content["forecasts"])
+        return SnapshotReading(
+            self.complete,
+            attempted,
+            retrieved,
+            self.complete_at,
+            cached=self.complete is not None,
+            incomplete_issue=issue["issue_time"] if issue else None,
+            incomplete_count=available,
+        )
 
 
 def demo_snapshot():
@@ -78,6 +175,8 @@ def demo_snapshot():
                     "value": round(value, 2),
                     "unit": UNITS[output],
                     "valid_time": (origin + timedelta(hours=horizon)).isoformat(),
+                    "issue_time": origin.isoformat(),
+                    "method": "illustration",
                     "status": "fallback" if fallback else "ok",
                     "model": "illustrative provider" if fallback else "illustrative portfolio",
                     "model_version": "demo-v1",
@@ -92,6 +191,7 @@ def demo_snapshot():
             "unit": UNITS[key],
             "valid_time": origin.isoformat(),
             "acquired_at": origin.isoformat(),
+            "available_at": origin.isoformat(),
             "source": "synthetic illustration",
             "record_type": "modeled_estimate" if key == "us_aqi" else "provider_forecast",
         }
@@ -193,6 +293,7 @@ def demo_snapshot():
                 "kind": kind,
                 "event_id": key,
                 "run_id": "demo",
+                "location": "lahore",
                 "recorded_at": origin.isoformat(),
                 "issue": origin.isoformat(),
                 "record": record,

@@ -20,5 +20,5 @@ The scientific v2 comparison has verified baseline, SARIMAX, Random Forest, and 
 
 - The one-time [final retrospective evaluation](final-retrospective.md) is complete. The frozen routing remains a candidate portfolio. The [operational interface and storage milestone](operational-infrastructure.md) has local fixtures and awaits hosted access.
 - Verify hosted Feature Store and Model Registry behavior. Connect inference, training, and model promotion to evidence from scheduled and drift-triggered workflows.
-- The [four LangGraph agents](agents.md) are implemented locally with ledger checkpoints. Hosted activity storage, prospective monitoring and automation remain pending.
+- The [four LangGraph agents](agents.md) are integrated in develop with ledger checkpoints. Hosted activity storage and prospective monitoring remain pending. The [automation workflow](operations-workflows.md) records local recovery evidence and the remaining hosted and operational qualification steps.
 - Deploy the public dashboard and demonstrate the full hosted workflow. The [requirements](requirements.md) record the assignment deliverables, source distinctions, and submission deadline.

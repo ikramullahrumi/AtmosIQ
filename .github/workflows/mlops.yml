@@ -1,0 +1,142 @@
+name: Lahore operational pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        type: choice
+        required: true
+        options: [smoke, registry, hourly, daily, drift]
+      confirmed:
+        description: Owner authorization for scoped hosted access
+        type: boolean
+        default: false
+      slot:
+        description: Optional UTC ISO hour for recovery or scoped testing
+        type: string
+      live_llm:
+        description: Owner authorization for live LLM wording during a manual run
+        type: boolean
+        default: false
+      registry_run_id:
+        description: Approved Actions run containing the checksummed registry-candidates artifact
+        type: string
+  schedule:
+    - cron: '12 * * * *'
+    - cron: '43 3 * * *'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: atmosiq-hosted-lahore
+  cancel-in-progress: false
+
+jobs:
+  pipeline:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.confirmed)
+      || (github.event_name == 'schedule' && vars.ATMOSIQ_ENABLE_OPERATIONAL == 'true'
+      && github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    environment: atmosiq-operations
+    timeout-minutes: 25
+    env:
+      HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
+      HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
+      HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+      PIPELINE_DATASET: ${{ vars.ATMOSIQ_PIPELINE_DATASET }}
+      DATASET_PLAN: ${{ vars.ATMOSIQ_TRAINING_PLAN }}
+      MONITORING_KEY: ${{ vars.ATMOSIQ_MONITORING_KEY }}
+      DRIFT_ENABLED: ${{ vars.ATMOSIQ_ENABLE_DRIFT }}
+      REQUESTED_SLOT: ${{ inputs.slot }}
+      REQUESTED_TASK: ${{ inputs.task }}
+      CRON: ${{ github.event.schedule }}
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install independent environments
+        run: |
+          python -m venv .forecast
+          python -m venv .store
+          .forecast/bin/python -m pip install --require-hashes -r requirements/forecast-linux.txt
+          .store/bin/python -m pip install --require-hashes -r requirements/store-linux.txt
+          .forecast/bin/python -m pip install --no-deps --no-build-isolation -e .
+          .store/bin/python -m pip install --no-deps --no-build-isolation -e .
+      - name: Fetch approved registry candidates
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.task == 'registry')
+          || (vars.ATMOSIQ_FORECAST_PACKAGE_RUN != ''
+          && (inputs.task == 'hourly' || github.event.schedule == '12 * * * *'))
+        uses: actions/download-artifact@v6
+        with:
+          name: registry-candidates
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.registry_run_id || vars.ATMOSIQ_FORECAST_PACKAGE_RUN }}
+          path: artifacts/staged-candidates
+      - name: Execute the selected operation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          MANUAL_LLM: ${{ inputs.live_llm }}
+          GROQ_MODEL: ${{ vars.GROQ_MODEL }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$HOPSWORKS_PROJECT" && test -n "$HOPSWORKS_API_KEY" && test -n "$PIPELINE_DATASET"
+          mkdir -p artifacts/operation
+          task="${REQUESTED_TASK:-hourly}"
+          if [ "$CRON" = '43 3 * * *' ]; then task=daily; fi
+          CREATED="$(gh api "repos/$GH_REPOSITORY/actions/runs/$GH_RUN_ID" --jq '.created_at')"
+          slot="${REQUESTED_SLOT:-$(date -u -d "$CREATED" '+%Y-%m-%dT%H:00:00Z')}"
+          case "$task" in
+            hourly)
+              args=()
+              if [ -n "$MONITORING_KEY" ]; then args+=(--monitoring-key "$MONITORING_KEY"); fi
+              if [ "$MANUAL_LLM" = true ]; then args+=(--live-llm); fi
+              if [ -d artifacts/staged-candidates/models ]; then
+                args+=(--packages artifacts/staged-candidates/models)
+                args+=(--comparison artifacts/staged-candidates/comparison)
+              fi
+              .forecast/bin/python -m atmosiq.mlops --slot "$slot" --work artifacts/operation \
+                --sdk-python .store/bin/python --dataset "$PIPELINE_DATASET" --owner-confirmed "${args[@]}"
+              if [ "$DRIFT_ENABLED" = true ]; then
+                .forecast/bin/python -m atmosiq.training_job --slot "$slot" --trigger drift \
+                  --sdk-python .store/bin/python --dataset "$PIPELINE_DATASET" \
+                  --plan-name "$DATASET_PLAN" --work artifacts/operation --owner-confirmed
+              fi
+              ;;
+            daily|drift)
+              .forecast/bin/python -m atmosiq.training_job --slot "$slot" --trigger "$task" \
+                --sdk-python .store/bin/python --dataset "$PIPELINE_DATASET" \
+                --plan-name "$DATASET_PLAN" --work artifacts/operation --owner-confirmed
+              ;;
+            smoke)
+              .store/bin/python -m atmosiq.pipeline_store --dataset "$PIPELINE_DATASET" \
+                --owner-confirmed check "$slot"
+              ;;
+            registry)
+              .store/bin/python -m atmosiq.operations \
+                --comparison artifacts/staged-candidates/comparison registry-smoke \
+                --packages artifacts/staged-candidates/models --forecast-python .forecast/bin/python \
+                --owner-confirmed > artifacts/operation/registry.json
+              ;;
+          esac
+      - name: Retain sanitized diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: operation-diagnostics
+          path: |
+            artifacts/operation/failure.json
+            artifacts/operation/training.json
+            artifacts/operation/registry.json
+          if-no-files-found: ignore
+          retention-days: 14

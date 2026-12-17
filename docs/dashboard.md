@@ -38,11 +38,29 @@ attribution. Treat historical sources as modeled/reanalysis evidence and
 retain the rain event convention. Public distribution of a generated export
 requires approval of the underlying artifact sharing rights.
 
-The dashboard uses short live cache intervals and digest-verified, cached
-research. It handles stale, unavailable and incomplete data independently.
+Local snapshot files are read on each live render. HTTPS reads share a
+process-local cache by configured endpoint. Set `ATMOSIQ_SNAPSHOT_CACHE_SECONDS`
+to an integer from 1 to 300 seconds (default 30). **Refresh live data** requests
+revalidation, coalesces with an in-flight request and has a one-second
+cooldown. Ordinary renders use the current result for the configured lifetime,
+including after a failure. A hosted endpoint must honor revalidation.
+
+Each HTTPS attempt has a six-second total deadline, a three-second socket
+inactivity timeout, up to two HTTPS redirects, a 2,000,000-byte body limit
+and zero retries. The app terminates the reader process on deadline. It
+shows sanitized connection status and timestamps separately from the issue
+and publication times. Valid complete data may remain visible as cached
+after a failed or partial refresh. Research exports are cached separately
+by file and modification time.
 Readers can inspect actual values and provenance in a table without
 relying on color. Browser screenshots and runtime measurement belong under
 ignored artifacts rather than source control.
+
+CI installs the matching CPython 3.13 forecast and dashboard locks in one
+hash-checked transaction. The dashboard locks resolve the `dashboard` extra
+against the existing forecast pins. Regenerate each dashboard lock with the
+command in its header after a dependency change, then verify both locks
+together. Operational workers continue to use the forecast and store locks.
 
 To repeat the visual smoke, install Playwright in a development environment
 and run tests/browser_review.py with a loopback app URL and an ignored output

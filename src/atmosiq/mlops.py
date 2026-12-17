@@ -1,0 +1,505 @@
+"""Recover, run and publish one operational forecast through durable checkpoints."""
+
+import argparse
+import base64
+import gzip
+import json
+import os
+import sqlite3
+import subprocess
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+
+from atmosiq.domain import CITY
+from atmosiq.feature_store import feature_record
+from atmosiq.forecast import Issue, forecast, time_key
+from atmosiq.ingestion.capture_index import SLOT_FORMAT, rebuild_index
+from atmosiq.ingestion.operational import LIVE_SOURCES, collect_hour, read_issue
+from atmosiq.ingestion.storage import write_snapshot
+from atmosiq.ledger import Ledger
+from atmosiq.publication import UNITS, canonical, digest, envelope, forecast_method
+from atmosiq.time import HOUR, LOCAL_TIME, timestamp, utc_hour
+
+CAPTURE_FILES = ("features.json", *(f"{source.name}.json" for source in LIVE_SOURCES))
+MAX_CHECKPOINT = 16_000_000
+MAX_LEDGER = 80_000_000
+HISTORY = 48
+COMPARISON = Path("artifacts/model-selection/review")
+PUBLIC_FIELDS = {
+    "agent": (
+        "agent",
+        "status",
+        "health",
+        "freshness",
+        "duration_ms",
+        "sources",
+        "expected_keys",
+        "actual_keys",
+        "reason",
+        "results",
+    ),
+    "alert": (
+        "alert_id",
+        "title",
+        "category",
+        "severity",
+        "status",
+        "transition",
+        "thresholds",
+        "threshold_source",
+        "threshold_version",
+        "unit",
+        "guidance",
+        "triggers",
+        "limitations",
+    ),
+    "report": (
+        "title",
+        "trigger",
+        "forecast_ref",
+        "alert_refs",
+        "health",
+        "freshness",
+        "sources",
+        "text",
+        "wording",
+    ),
+    "llm_call": ("agent", "status", "latency_ms", "failure", "attempt"),
+    "drift": (
+        "metric",
+        "type",
+        "status",
+        "score",
+        "threshold",
+        "sample_count",
+        "reference",
+        "reason",
+        "threshold_version",
+    ),
+    "notification": ("drift_ref", "status"),
+    "retraining": ("drift_ref", "status"),
+}
+
+
+def capture_bundle(marker):
+    saved = read_issue(marker)
+    if saved is None:
+        raise ValueError("capture is not a validated version 2 issue")
+    issue, _ = saved
+    attempt = marker.parent / "attempts" / issue["attempt"]
+    files = {
+        name: base64.b64encode((attempt / name).read_bytes()).decode() for name in CAPTURE_FILES
+    }
+    return {"schema_version": 1, "issue": issue, "files": files}
+
+
+def restore_capture(root, slot, bundle):
+    issue = bundle["issue"]
+    attempt = issue["attempt"]
+    if (
+        bundle["schema_version"] != 1
+        or set(bundle["files"]) != set(CAPTURE_FILES)
+        or len(attempt) != 32
+        or any(c not in "0123456789abcdef" for c in attempt)
+        or timestamp(issue["scheduled_hour_utc"]) != slot
+        or timestamp(issue["issue_hour_utc"]) != slot
+    ):
+        raise ValueError("unrecognized checkpoint capture")
+    marker = root / slot.strftime(SLOT_FORMAT) / "issue.json"
+    if marker.exists():
+        if capture_bundle(marker) != bundle:
+            raise ValueError("durable capture identity differs")
+        return marker
+    directory = marker.parent / "attempts" / attempt
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, content in bundle["files"].items():
+        data = base64.b64decode(content, validate=True)
+        if len(data) > MAX_CHECKPOINT:
+            raise ValueError("capture exceeds configured size")
+        (directory / name).write_bytes(data)
+    write_snapshot(marker, issue)
+    try:
+        capture_bundle(marker)
+    except (ValueError, OSError):
+        marker.unlink()
+        raise
+    return marker
+
+
+def private_ledger(path, target, *, now=None):
+    with sqlite3.connect(path) as source, sqlite3.connect(target) as copy:
+        source.backup(copy)
+        if now is not None:
+            # The hosted forecast groups retain older records. Keep the rolling drift window
+            # and the most recent healthy issue in the working checkpoint.
+            current = Ledger(target).latest_healthy(CITY)
+            protect = current[0]["issue"] if current else ""
+            copy.execute(
+                "DELETE FROM forecasts WHERE issue < ? AND issue <> ?",
+                (time_key(now - 8 * 24 * HOUR), protect),
+            )
+    data = target.read_bytes()
+    if len(data) > MAX_LEDGER:
+        raise ValueError("ledger checkpoint exceeds the configured workspace budget")
+    blob = gzip.compress(data, mtime=0)
+    if len(blob) > MAX_CHECKPOINT:
+        raise ValueError("ledger checkpoint exceeds the configured transport budget")
+    return blob
+
+
+def restore_ledger(path, blob):
+    import io
+
+    with gzip.GzipFile(fileobj=io.BytesIO(blob)) as source:
+        data = source.read(MAX_LEDGER + 1)
+    if len(data) > MAX_LEDGER or not data.startswith(b"SQLite format 3\0"):
+        raise ValueError("invalid ledger checkpoint")
+    path.write_bytes(data)
+    with sqlite3.connect(path) as db:
+        if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise ValueError("ledger checkpoint did not pass SQLite validation")
+
+
+def public_snapshot(ledger, issue, records, generated):
+    metadata, rows = ledger.read(issue)
+    current = []
+    aliases = {"rain_probability": "precipitation_probability"}
+    for output, unit in UNITS.items():
+        for row in records:
+            if (
+                row.field != aliases.get(output, output)
+                or row.valid_at != issue.issue
+                or row.published_issue_at != issue.cutoff
+                or row.value is None
+            ):
+                continue
+            value = row.value / 100 if output == "rain_probability" else row.value
+            current.append(
+                {
+                    "output": output,
+                    "value": value,
+                    "unit": unit,
+                    "valid_time": time_key(row.valid_at),
+                    "acquired_at": time_key(row.acquired_at),
+                    "available_at": time_key(row.available_at),
+                    "source": row.source,
+                    "record_type": "modeled_estimate"
+                    if output == "us_aqi"
+                    else "provider_forecast",
+                }
+            )
+    selected = []
+    for kind, fields in PUBLIC_FIELDS.items():
+        for event in ledger.activities(kind, location=issue.location)[-35:]:
+            if event["issue"] > time_key(issue.issue):
+                continue
+            record = event["record"]
+            selected.append(
+                {**event, "record": {key: record[key] for key in fields if key in record}}
+            )
+    forecasts = [
+        {
+            **{
+                key: row[key]
+                for key in (
+                    "output",
+                    "horizon",
+                    "valid_time",
+                    "status",
+                    "value",
+                    "model",
+                    "model_version",
+                    "provenance",
+                    "fallback_reason",
+                )
+            },
+            "unit": UNITS[row["output"]],
+            "issue_time": time_key(issue.issue),
+            "method": forecast_method(row["model"], "live"),
+        }
+        for row in rows
+    ]
+    published = max([generated, *(timestamp(event["recorded_at"]) for event in selected)])
+    value = {
+        "mode": "live",
+        "generated_at": time_key(published),
+        "current": current,
+        "forecasts": forecasts,
+        "activity": selected,
+        "issue": {
+            "location": issue.location,
+            "issue_time": time_key(issue.issue),
+            "cutoff": time_key(issue.cutoff),
+            "portfolio_version": issue.portfolio_version,
+            "state": metadata["state"],
+            "health": metadata["health"],
+        },
+    }
+    return envelope(value)
+
+
+def key(slot, name):
+    return f"{slot.strftime(SLOT_FORMAT)}/{name}"
+
+
+class Worker:
+    """Run SDK work in its locked environment without sharing credentials with model child calls."""
+
+    def __init__(self, python, work, dataset):
+        self.python, self.work, self.dataset = python, work, dataset
+
+    def call(self, command, *args, missing=False):
+        cmd = [
+            str(self.python),
+            "-m",
+            "atmosiq.pipeline_store",
+            "--dataset",
+            self.dataset,
+            "--owner-confirmed",
+            command,
+            *map(str, args),
+        ]
+        for _ in range(2):
+            try:
+                result = subprocess.run(cmd, capture_output=True, check=False, timeout=180)
+            except subprocess.TimeoutExpired:
+                continue
+            if missing and result.returncode == 3:
+                return False
+            if result.returncode == 0:
+                return True
+        raise RuntimeError(f"hosted {command} failed after two attempts")
+
+    def pull(self, slot, root, ledger):
+        self.call("recover", time_key(slot), root, ledger, HISTORY)
+
+    def get(self, identity):
+        incoming = self.work / "download.bin"
+        return incoming.read_bytes() if self.call("get", identity, incoming, missing=True) else None
+
+    def put(self, identity, data):
+        outgoing = self.work / "upload.bin"
+        outgoing.write_bytes(data)
+        self.call("put", identity, outgoing, sha256(data).hexdigest())
+
+    def features(self, marker):
+        self.call("features", marker)
+
+    def issue(self, record):
+        outgoing = self.work / "issue-handoff.json"
+        outgoing.write_bytes(canonical(record))
+        self.call("issue", outgoing)
+
+
+def reconcile_gaps(store, root, slot):
+    prior = [
+        timestamp(bundle["issue"]["issue_hour_utc"])
+        for marker in root.glob("*/issue.json")
+        if (bundle := capture_bundle(marker))
+        and timestamp(bundle["issue"]["issue_hour_utc"]) < slot
+    ]
+    if not prior:
+        return
+    start = max(max(prior), slot - HISTORY * HOUR)
+    for step in range(1, (slot - start) // HOUR):
+        missed = start + step * HOUR
+        store.put(
+            key(missed, "missed.json"),
+            canonical(
+                {
+                    "status": "missed_acquisition",
+                    "slot": time_key(missed),
+                }
+            ),
+        )
+
+
+def pipeline(
+    store,
+    work,
+    slot,
+    *,
+    now,
+    collect=collect_hour,
+    packages=None,
+    comparison=COMPARISON,
+    fallback=(),
+    daily=False,
+    wording=None,
+    monitors=(),
+    samples=(),
+):
+    from atmosiq.agents import Agents, captured
+    from atmosiq.operations import local_captures
+    from atmosiq.registry import predictors, read_packages, routing
+
+    if slot != utc_hour(slot) or slot > utc_hour(now):
+        raise ValueError("pipeline requires an elapsed or current UTC slot")
+    work.mkdir(parents=True, exist_ok=True)
+    manifest = routing()
+    root, database = work / "captures", work / "ledger.sqlite"
+    phase = "recovery"
+    try:
+        if data := store.get(key(slot, "complete.json")):
+            return json.loads(data)
+        if data := store.get(key(slot, "handoff.json")):
+            phase = "publication"
+            return publish(store, slot, json.loads(data))
+        store.pull(slot, root, database)
+        ledger = Ledger(database)
+        reconcile_gaps(store, root, slot)
+        marker = root / slot.strftime(SLOT_FORMAT) / "issue.json"
+        phase = "acquisition"
+        if not marker.exists():
+            if utc_hour(now) != slot:
+                result = {"status": "missed_acquisition", "slot": time_key(slot)}
+                store.put(key(slot, "missed.json"), canonical(result))
+                return result
+            if collect(root, scheduled=slot)["status"] != "complete":
+                raise RuntimeError("collector did not produce a complete issue")
+        captured_issue = capture_bundle(marker)
+        if timestamp(captured_issue["issue"]["issue_hour_utc"]) != slot:
+            raise ValueError("capture hour does not belong to the workflow slot")
+        phase = "capture_persistence"
+        store.put(key(slot, "capture.json"), canonical(captured_issue))
+        phase = "feature_verification"
+        store.features(marker)
+        rebuild_index(root)
+        issue = Issue(
+            CITY, slot, timestamp(captured_issue["issue"]["issued_at_utc"]), manifest.version
+        )
+        records = local_captures(root)
+        if not captured(issue, records):
+            raise ValueError("capture does not carry verified origin and horizon coverage")
+        approved = max(now, issue.cutoff)
+        phase = "model_loading"
+        model_packages = read_packages(packages, comparison, allow_missing=True) if packages else {}
+        loaded = predictors(model_packages, manifest)
+        phase = "agent_execution"
+        state = Agents(ledger, wording=wording, monitors=monitors, samples=samples).run(
+            issue,
+            ingested=True,
+            daily=daily,
+            as_of=approved,
+            predict=lambda: forecast(issue, manifest, records, loaded, provider_fallback=fallback),
+        )
+        if state.forecast_ref is None:
+            raise RuntimeError("forecast agent did not persist an issue")
+        metadata, rows = ledger.read(issue)
+        result = {
+            "status": metadata["state"],
+            "health": metadata["health"],
+            "slot": time_key(slot),
+            "agent_status": state.status,
+            "keys": len(rows),
+            "run_id": state.run_id,
+        }
+        activity = [
+            event
+            for kind in PUBLIC_FIELDS
+            for event in ledger.activities(kind, run_id=state.run_id)
+        ]
+        started = next(
+            event["record"]["as_of"]
+            for event in reversed(activity)
+            if event["kind"] == "agent" and event["record"].get("agent") == "workflow"
+        )
+        public = public_snapshot(ledger, issue, records, timestamp(started))
+        handoff = {
+            "schema_version": 1,
+            "result": result,
+            "metadata": metadata,
+            "forecasts": rows,
+            "activity": activity,
+            "public": public,
+            "feature_key": digest(
+                feature_record(
+                    json.loads(
+                        (
+                            marker.parent
+                            / "attempts"
+                            / captured_issue["issue"]["attempt"]
+                            / "features.json"
+                        ).read_bytes()
+                    )
+                )
+            ),
+        }
+        phase = "ledger_checkpoint"
+        if store.get(key(slot, "ledger.sqlite.gz")) is None:
+            store.put(
+                key(slot, "ledger.sqlite.gz"),
+                private_ledger(database, work / "copy.sqlite", now=slot),
+            )
+        store.put(key(slot, "handoff.json"), canonical(handoff))
+        phase = "publication"
+        return publish(store, slot, handoff)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        # This record is local diagnostics when the hosted service itself is unavailable.
+        write_snapshot(
+            work / "failure.json",
+            {"slot": time_key(slot), "status": "processing_failed", "phase": phase},
+        )
+        raise
+
+
+def publish(store, slot, handoff):
+    result = handoff["result"]
+    store.issue(handoff)
+    store.put(key(slot, "public.json"), canonical(handoff["public"]))
+    store.put(key(slot, "complete.json"), canonical(result))
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--slot", type=timestamp, required=True)
+    parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("--sdk-python", type=Path, required=True)
+    parser.add_argument("--dataset", required=True)
+    parser.add_argument("--packages", type=Path)
+    parser.add_argument("--monitoring-key")
+    parser.add_argument("--live-llm", action="store_true")
+    parser.add_argument("--comparison", type=Path, default=COMPARISON)
+    parser.add_argument("--fallback", action="append", default=[], choices=tuple(UNITS))
+    parser.add_argument("--owner-confirmed", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.owner_confirmed or not all(
+        os.getenv(key) for key in ("HOPSWORKS_PROJECT", "HOPSWORKS_API_KEY")
+    ):
+        parser.exit(2, "Hosted execution requires authorized project access and credentials.\n")
+    args.work.mkdir(parents=True, exist_ok=True)
+    store = Worker(args.sdk_python, args.work, args.dataset)
+    try:
+        from atmosiq.monitoring import Monitor
+        from atmosiq.wording import groq_wording
+
+        monitor_data = {}
+        if args.monitoring_key:
+            data = store.get(args.monitoring_key)
+            if data is not None:
+                monitor_data = json.loads(data)
+                if monitor_data.get("schema_version") != 1:
+                    raise ValueError("unsupported monitoring evidence schema")
+        result = pipeline(
+            store,
+            args.work,
+            args.slot,
+            now=datetime.now(UTC),
+            packages=args.packages,
+            comparison=args.comparison,
+            fallback=args.fallback,
+            daily=args.slot.astimezone(LOCAL_TIME).hour == 7,
+            monitors=[Monitor(**item) for item in monitor_data.get("references", [])],
+            samples=monitor_data.get("samples", []),
+            wording=groq_wording(owner_confirmed=True) if args.live_llm else None,
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        parser.exit(1, f"Hourly processing failed ({type(exc).__name__}).\n")
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    main()

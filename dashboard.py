@@ -1,15 +1,19 @@
 """AtmosIQ dashboard entry point."""
 
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 
-from atmosiq.dashboard_data import LABELS, demo_snapshot, live_snapshot, read_bounded
+from atmosiq.dashboard_data import (
+    LABELS,
+    SnapshotReader,
+    cache_lifetime,
+    demo_snapshot,
+    read_bounded,
+)
 from atmosiq.dashboard_research import LIMIT, load_research
-from atmosiq.publication import UNITS
+from atmosiq.publication import UNITS, forecast_method
 from atmosiq.time import LOCAL_TIME, timestamp
 
 MINT = "#76D5B9"
@@ -57,11 +61,15 @@ def label(name):
     return LABELS.get(name, MODEL_NAMES.get(name, name.replace("_", " ").capitalize()))
 
 
-def local(value, *, brief=False):
+def local(value, *, brief=False, seconds=False):
+    if seconds:
+        fmt = "%d %b %Y, %H:%M:%S PKT"
+    else:
+        fmt = "%H:%M" if brief else "%d %b %Y, %H:%M PKT"
     return (
-        timestamp(value)
+        (value if isinstance(value, datetime) else timestamp(value))
         .astimezone(LOCAL_TIME)
-        .strftime("%H:%M" if brief else "%d %b %Y, %H:%M PKT")
+        .strftime(fmt)
     )
 
 
@@ -97,24 +105,49 @@ def plot(fig, key, alt, *, height=320):
     )
 
 
-@st.cache_data(ttl=60, max_entries=4, show_spinner=False)
-def cached_live(source):
-    return live_snapshot()
-
-
 @st.cache_data(max_entries=3, show_spinner=False)
 def cached_research(path, modification):
     return load_research(read_bounded(path, LIMIT))
 
 
+@st.cache_resource(max_entries=4, show_spinner=False)
+def snapshot_reader(source, lifetime):
+    return SnapshotReader(source, lifetime)
+
+
 def snapshot():
     if mode == "Demonstration":
         return demo_snapshot()
-    try:
-        return cached_live(os.getenv("ATMOSIQ_SNAPSHOT", ""))
-    except (OSError, ValueError, KeyError, TypeError):
-        st.warning("The live publication could not be loaded. Research pages remain available.")
-        return {"issue": None, "forecasts": [], "current": [], "activity": []}
+    reading = snapshot_reader(os.getenv("ATMOSIQ_SNAPSHOT", ""), cache_lifetime()).read(
+        refresh=refresh_live
+    )
+    if reading.error:
+        reason = {
+            "deadline": "Retrieval deadline exceeded.",
+            "unreachable": "Source unavailable.",
+            "invalid": "Snapshot validation failed.",
+        }[reading.error]
+        st.warning(f"The live publication could not be loaded. {reason}")
+    if reading.incomplete_count is not None:
+        if reading.incomplete_issue:
+            st.warning(
+                f"Incomplete issue at {local(reading.incomplete_issue)}. "
+                f"{reading.incomplete_count} of 192 forecast values are available."
+            )
+        else:
+            st.warning("The latest publication has no forecast issue.")
+    if reading.cached:
+        displayed = local(reading.retrieved_at, seconds=True)
+        st.info(f"Showing a cached publication retrieved {displayed}.")
+    elif reading.content:
+        st.caption(f"Displayed publication retrieved {local(reading.retrieved_at, seconds=True)}")
+    attempted = local(reading.attempted_at, seconds=True)
+    successful = (
+        local(reading.last_success_at, seconds=True) if reading.last_success_at else "Unavailable"
+    )
+    health = "Failed" if reading.error else "Reachable"
+    st.caption(f"Connection {health} · Last attempt {attempted} · Last success {successful}")
+    return reading.content or {"issue": None, "forecasts": [], "current": [], "activity": []}
 
 
 def notice(content):
@@ -131,11 +164,18 @@ def notice(content):
             )
     issue = content["issue"]
     if issue:
-        if issue["health"] != "healthy":
+        available = sum(row["value"] is not None for row in content["forecasts"])
+        if issue["state"] != "completed":
+            if available:
+                st.warning(f"Incomplete issue. {available} of 192 forecast values are available.")
+            else:
+                st.warning("Incomplete issue. No forecast values are available.")
+        elif issue["health"] != "healthy":
             st.warning(
                 f"{issue['health'].capitalize()} issue · provider fallbacks or unavailable "
                 "values are identified in the forecast details."
             )
+        st.caption(f"{available} of 192 forecast values available")
         if (
             mode != "Demonstration"
             and (datetime.now(UTC) - timestamp(issue["cutoff"])).total_seconds() > 7200
@@ -163,10 +203,12 @@ def line_forecast(rows, output, key):
     if all(row["value"] is None for row in rows):
         st.info("All forecast values for this output are unavailable or undefined.")
         return
+    import plotly.graph_objects as go
+
     by_hour = {row["horizon"]: row for row in rows}
-    origin = timestamp(rows[0]["valid_time"]) - pd.Timedelta(hours=rows[0]["horizon"])
+    origin = timestamp(rows[0]["valid_time"]) - timedelta(hours=rows[0]["horizon"])
     x = [
-        (origin + pd.Timedelta(hours=h)).astimezone(LOCAL_TIME).replace(tzinfo=None)
+        (origin + timedelta(hours=h)).astimezone(LOCAL_TIME).replace(tzinfo=None)
         for h in range(1, 25)
     ]
     fig = go.Figure()
@@ -312,6 +354,8 @@ def overview():
 
 
 def forecasts():
+    import pandas as pd
+
     st.title("Forecast intelligence")
     content = snapshot()
     notice(content)
@@ -335,6 +379,9 @@ def forecasts():
                     "Forecast": shown(output, row["value"]),
                     "Status": row["status"],
                     "Source or model": row["model"],
+                    "Method": label(
+                        row.get("method") or forecast_method(row["model"], content["mode"])
+                    ),
                     "Version": row["model_version"],
                     "Provenance": "; ".join(row.get("provenance", [])),
                     "Fallback reason": row.get("fallback_reason"),
@@ -348,6 +395,8 @@ def forecasts():
 
 
 def alerts_reports():
+    import pandas as pd
+
     st.title("Alerts and reports")
     content = snapshot()
     notice(content)
@@ -423,6 +472,9 @@ def alerts_reports():
 
 
 def history(evidence):
+    import pandas as pd
+    import plotly.graph_objects as go
+
     data = evidence["history"]
     st.caption(
         f"{sum(data['counts'].values()):,} archived hourly rows · modeled/reanalysis sources"
@@ -500,6 +552,9 @@ def history(evidence):
 
 
 def evaluation(evidence):
+    import pandas as pd
+    import plotly.graph_objects as go
+
     track = st.radio(
         "Evidence cohort", ["Retrospective comparison", "Held-out retrospective"], horizontal=True
     )
@@ -599,6 +654,8 @@ def evaluation(evidence):
 
 
 def shap(evidence):
+    import plotly.graph_objects as go
+
     st.caption(
         f"Verified TreeSHAP · Random Forest {evidence['forest_generation'][:12]} · "
         f"{evidence['explanation_track']}"
@@ -678,6 +735,8 @@ def research():
 
 
 def monitoring():
+    import pandas as pd
+
     st.title("Agent activity and system monitoring")
     content = snapshot()
     notice(content)
@@ -778,6 +837,7 @@ mode = st.sidebar.radio(
     index=1 if st.query_params.get("data") == "demo" else 0,
     key="mode",
 )
+refresh_live = mode == "Live" and st.sidebar.button("Refresh live data")
 navigation = st.navigation(
     [
         st.Page(overview, title="Overview", default=True),
