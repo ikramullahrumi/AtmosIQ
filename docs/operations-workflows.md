@@ -105,6 +105,14 @@ Origins and targets stay within their partition and the fitting stages
 cannot see comparison targets. Forecast evaluation retains per-output and
 per-horizon paired scores, the +24 check, and an incumbent decision.
 
+The operational cohort key is the UTC forecast origin, output and horizon.
+The origin must fall on a UTC hour and the valid time must equal the origin
+plus the horizon. The workflow rejects naive or invalid timestamps and
+duplicate keys, including equivalent offset spellings and conflicting
+records, before they can count toward coverage. Invalid cohorts reach no
+training adapter. Distinct origins and horizons can share a valid time.
+Candidate and incumbent comparisons use the same canonical forecast keys.
+
 The orchestration supports SARIMAX, Random Forest and LSTM through the
 operational adapter interface. The task does not yet bind production training
 adapters or eligible datasets. The independently versioned operational
