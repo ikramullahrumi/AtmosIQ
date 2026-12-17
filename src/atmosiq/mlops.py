@@ -23,7 +23,7 @@ from atmosiq.ledger_checkpoint import (
     archive_reference,
     private_ledger,
 )
-from atmosiq.publication import UNITS, canonical, digest, envelope
+from atmosiq.publication import UNITS, canonical, digest, envelope, forecast_method
 from atmosiq.time import HOUR, LOCAL_TIME, timestamp, utc_hour
 
 CAPTURE_FILES = ("features.json", *(f"{source.name}.json" for source in LIVE_SOURCES))
@@ -151,6 +151,7 @@ def public_snapshot(ledger, issue, records, generated):
                     "unit": unit,
                     "valid_time": time_key(row.valid_at),
                     "acquired_at": time_key(row.acquired_at),
+                    "available_at": time_key(row.available_at),
                     "source": row.source,
                     "record_type": "modeled_estimate"
                     if output == "us_aqi"
@@ -183,12 +184,15 @@ def public_snapshot(ledger, issue, records, generated):
                 )
             },
             "unit": UNITS[row["output"]],
+            "issue_time": time_key(issue.issue),
+            "method": forecast_method(row["model"], "live"),
         }
         for row in rows
     ]
+    published = max([generated, *(timestamp(event["recorded_at"]) for event in selected)])
     value = {
         "mode": "live",
-        "generated_at": time_key(generated),
+        "generated_at": time_key(published),
         "current": current,
         "forecasts": forecasts,
         "activity": selected,

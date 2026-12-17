@@ -29,10 +29,10 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - name: Install the forecasting lock
+      - name: Install the forecasting and dashboard locks
         run: |
           python -m venv .venv
-          ${{ matrix.python }} -m pip install --require-hashes -r requirements/forecast-${{ matrix.lock }}.txt
+          ${{ matrix.python }} -m pip install --require-hashes -r requirements/forecast-${{ matrix.lock }}.txt -r requirements/dashboard-${{ matrix.lock }}.txt
           ${{ matrix.python }} -m pip install --no-build-isolation --no-deps -e .
           ${{ matrix.python }} -m pip check
       - run: ${{ matrix.python }} -m ruff check .
