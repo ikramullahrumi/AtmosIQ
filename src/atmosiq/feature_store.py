@@ -2,6 +2,8 @@
 
 import json
 import os
+import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import isfinite
@@ -22,6 +24,101 @@ class Group:
     event_time: str
     columns: dict[str, str]
     nullable: tuple[str, ...]
+
+
+def exception_context(error):
+    """Describe exception types and structured service codes without using their messages."""
+    if isinstance(error, StoreFailure):
+        return str(error)
+    chain = []
+    seen = set()
+    status = service_code = None
+    while error is not None and id(error) not in seen and len(chain) < 8:
+        seen.add(id(error))
+        error_type = type(error)
+        name = error_type.__name__
+        chain.append(name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name) else "Exception")
+        if error_type.__module__ in ("hopsworks_common.client.exceptions", "requests.exceptions"):
+            response = getattr(error, "response", None)
+            code = getattr(response, "status_code", None)
+            if status is None and type(code) is int and 400 <= code <= 599:
+                status = code
+            code = getattr(error, "error_code", None)
+            if service_code is None and error_type.__name__ == "RestAPIError":
+                if type(code) is str and re.fullmatch(r"[0-9]{6}", code):
+                    code = int(code)
+                if type(code) is int and 100000 <= code <= 999999:
+                    service_code = code
+        error = error.__cause__ or error.__context__
+    fields = [f"exception={chain[0]}"]
+    if len(chain) > 1:
+        fields.append(f"causes={'>'.join(chain[1:])}")
+    if status is not None:
+        fields.append(f"http_status={status}")
+    if service_code is not None:
+        fields.append(f"service_code={service_code}")
+    return " ".join(fields)
+
+
+class StoreFailure(RuntimeError):
+    """Safe to display at command boundaries. The implicit exception context stays private."""
+
+    def __init__(self, stage, error, group=None, detail=None):
+        self.stage = stage
+        context = exception_context(error)
+        if isinstance(error, StoreFailure):
+            context = f"cause_{context}"
+        fields = [f"stage={stage}"]
+        if group is not None and re.fullmatch(r"lahore_[a-z0-9_]{1,56}", group.name):
+            fields.extend((f"group={group.name}", f"version={group.version:d}"))
+        fields.append(context)
+        if detail:
+            fields.append(detail)
+        super().__init__(" ".join(fields))
+
+
+class StoreValidationFailure(StoreFailure, ValueError):
+    """A rejected schema or readback retains the validation error contract."""
+
+
+def _insert_failure_stage(error):
+    # The pinned SDK creates missing metadata inside insert. Inspect only known SDK frames.
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        trace = error.__traceback__
+        while trace is not None:
+            frame = trace.tb_frame
+            module = frame.f_globals.get("__name__", "")
+            function = frame.f_code.co_name
+            if (
+                module == "hsfs.core.feature_group_engine"
+                and function == "_save_feature_group_metadata"
+            ):
+                return "feature_group_creation"
+            if module.startswith("hsfs.") and function in (
+                "_parse_schema_feature_group",
+                "_validate_schema",
+            ):
+                return "schema_validation"
+            trace = trace.tb_next
+        error = error.__cause__ or error.__context__
+    return "upsert_execution"
+
+
+@contextmanager
+def _store_stage(stage, group=None):
+    try:
+        yield
+    except StoreFailure as error:
+        if stage != "fresh_connection":
+            raise
+        raise StoreFailure(stage, error, group) from None
+    except Exception as error:
+        if stage == "upsert_execution":
+            stage = _insert_failure_stage(error)
+        failure = StoreValidationFailure if stage == "schema_validation" else StoreFailure
+        raise failure(stage, error, group) from None
 
 
 RAW = Group(
@@ -370,50 +467,79 @@ def _store_time(stamp: datetime) -> datetime:
     return stamp + timedelta(microseconds=(-stamp.microsecond) % 1000)
 
 
+def _normalized_rows(frame, group):
+    with _store_stage("response_normalization", group):
+        rows = frame[list(group.columns)].to_dict(orient="records")
+        for row in rows:
+            for name, value in row.items():
+                if value is not None and value != value:
+                    row[name] = None
+                elif group.columns[name] == "timestamp" and isinstance(value, datetime):
+                    row[name] = value.replace(tzinfo=UTC) if value.tzinfo is None else as_utc(value)
+    return rows
+
+
+def _lookup_group(store, group):
+    with _store_stage("feature_group_lookup", group):
+        remote = store.get_feature_group(name=group.name, version=group.version)
+        if remote is None:
+            raise LookupError("Feature group was not returned")
+    return remote
+
+
 def publish_sample(
     store, group: Group, rows: list[dict], make_frame, *, fresh_store=None, verify_repeat=False
 ) -> dict:
     """Verify the exact stored batch after the routine write or explicit replay probe."""
-    checked = checked_rows(group, rows)
-    if not checked:
-        raise ValueError(f"empty {group.name} sample")
-    remote = store.get_or_create_feature_group(
-        name=group.name,
-        version=group.version,
-        primary_key=list(group.primary_key),
-        event_time=group.event_time,
-        online_enabled=False,
-    )
-    frame = make_frame(checked, group.columns)
+    with _store_stage("schema_validation", group):
+        checked = checked_rows(group, rows)
+        if not checked:
+            raise ValueError(f"empty {group.name} sample")
+    with _store_stage("feature_group_lookup", group):
+        remote = store.get_or_create_feature_group(
+            name=group.name,
+            version=group.version,
+            primary_key=list(group.primary_key),
+            event_time=group.event_time,
+            online_enabled=False,
+        )
+    with _store_stage("schema_validation", group):
+        frame = make_frame(checked, group.columns)
     writes = 2 if verify_repeat else 1
     for _ in range(writes):
-        remote.insert(frame, operation="upsert", write_options={"wait_for_job": True})
+        with _store_stage("upsert_execution", group):
+            remote.insert(frame, operation="upsert", write_options={"wait_for_job": True})
     stamps = [row[group.event_time] for row in checked]
     if fresh_store is not None:
-        remote = fresh_store().get_feature_group(name=group.name, version=group.version)
-    saved = remote.read(
-        start_time=min(stamps) - timedelta(seconds=1), end_time=max(stamps) + timedelta(seconds=1)
-    )
+        with _store_stage("fresh_connection", group):
+            reader = fresh_store()
+        remote = _lookup_group(reader, group)
+    with _store_stage("readback_query", group):
+        saved = remote.read(
+            start_time=min(stamps) - timedelta(seconds=1),
+            end_time=max(stamps) + timedelta(seconds=1),
+        )
+    normalized = _normalized_rows(saved, group)
     columns = group.primary_key
     expected = {tuple(row[name] for name in columns): row for row in checked}
     returned = set()
-    for row in saved[list(group.columns)].to_dict(orient="records"):
-        for name, value in row.items():
-            if value is not None and value != value:
-                row[name] = None
-            elif group.columns[name] == "timestamp" and isinstance(value, datetime):
-                row[name] = value.replace(tzinfo=UTC) if value.tzinfo is None else as_utc(value)
-        key = tuple(row[name] for name in columns)
-        if key in expected:
-            invalid = any(
-                value is not None and not _matches_type(group.columns[name], value)
-                for name, value in row.items()
-            )
-            if invalid or key in returned or row != expected[key]:
-                raise ValueError(f"{group.name} readback has a duplicate or altered sample")
-            returned.add(key)
+    with _store_stage("canonical_validation", group):
+        for row in normalized:
+            key = tuple(row[name] for name in columns)
+            if key in expected:
+                invalid = any(
+                    value is not None and not _matches_type(group.columns[name], value)
+                    for name, value in row.items()
+                )
+                if invalid or key in returned or row != expected[key]:
+                    raise StoreValidationFailure(
+                        "canonical_validation", ValueError(), group, "duplicate or altered sample"
+                    )
+                returned.add(key)
     if returned != expected.keys():
-        raise ValueError(f"{group.name} readback is missing expected samples")
+        raise StoreValidationFailure(
+            "durable_readback", ValueError(), group, "missing expected samples"
+        )
     return {
         "group": group.name,
         "version": group.version,
@@ -425,9 +551,13 @@ def publish_sample(
 def hosted_project():
     key = os.getenv("HOPSWORKS_API_KEY")
     project = os.getenv("HOPSWORKS_PROJECT")
-    if not key or not project:
-        raise ValueError("hosted access requires HOPSWORKS_API_KEY and HOPSWORKS_PROJECT")
-    try:
+    with _store_stage("authentication"):
+        if not key or not project:
+            raise StoreValidationFailure(
+                "authentication",
+                ValueError(),
+                detail="HOPSWORKS_API_KEY and HOPSWORKS_PROJECT required",
+            )
         import hopsworks
 
         kwargs = {"host": os.environ["HOPSWORKS_HOST"]} if os.getenv("HOPSWORKS_HOST") else {}
@@ -441,8 +571,6 @@ def hosted_project():
         if connected is None:
             raise RuntimeError("Hopsworks project is unavailable")
         return connected
-    except Exception as error:
-        raise RuntimeError(f"Hopsworks connection failed ({type(error).__name__})") from None
 
 
 def make_frame(rows, columns):
@@ -464,14 +592,9 @@ def hosted_smoke(raw: list[dict], features: list[dict]) -> list[dict]:
 
 
 def hosted_feature_store():
-    try:
-        return hosted_project().get_feature_store()
-    except (ValueError, RuntimeError):
-        raise
-    except Exception as error:
-        raise RuntimeError(
-            f"Hopsworks Feature Store unavailable ({type(error).__name__})"
-        ) from None
+    project = hosted_project()
+    with _store_stage("feature_store_lookup"):
+        return project.get_feature_store()
 
 
 def hosted_samples(groups, *, verify_repeat=False):
@@ -480,21 +603,16 @@ def hosted_samples(groups, *, verify_repeat=False):
     for group, rows in groups:
         if not 0 < len(rows) <= 500:
             raise ValueError("hosted publication requires a bounded nonempty sample")
-        try:
-            evidence.append(
-                publish_sample(
-                    store,
-                    group,
-                    rows,
-                    make_frame,
-                    fresh_store=hosted_feature_store,
-                    verify_repeat=verify_repeat,
-                )
+        evidence.append(
+            publish_sample(
+                store,
+                group,
+                rows,
+                make_frame,
+                fresh_store=hosted_feature_store,
+                verify_repeat=verify_repeat,
             )
-        except Exception as error:
-            raise RuntimeError(
-                f"Hopsworks write/readback failed for {group.name} ({type(error).__name__})"
-            ) from None
+        )
     return evidence
 
 
@@ -505,20 +623,11 @@ def read_at_cutoff(store, group, *, start, end, cutoff):
     start, end, cutoff = map(as_utc, (start, end, cutoff))
     if not start < end or end - start > timedelta(days=7):
         raise ValueError("use a bounded operational read of at most seven days")
-    try:
-        remote = store.get_feature_group(name=group.name, version=group.version)
+    remote = _lookup_group(store, group)
+    with _store_stage("readback_query", group):
         data = remote.read(start_time=start, end_time=end)
-    except Exception as error:
-        raise RuntimeError(
-            f"Hopsworks point-in-time read failed ({type(error).__name__})"
-        ) from None
     rows = []
-    for row in data[list(group.columns)].to_dict(orient="records"):
-        for name, value in row.items():
-            if value is not None and value != value:
-                row[name] = None
-            elif group.columns[name] == "timestamp" and isinstance(value, datetime):
-                row[name] = value.replace(tzinfo=UTC) if value.tzinfo is None else as_utc(value)
+    for row in _normalized_rows(data, group):
         if (
             start <= row[group.event_time] < end
             and row["issued_at"] <= cutoff
@@ -526,7 +635,8 @@ def read_at_cutoff(store, group, *, start, end, cutoff):
             and (group != FEATURES or row["track"] == "verified")
         ):
             rows.append(row)
-    return checked_rows(group, rows)
+    with _store_stage("canonical_validation", group):
+        return checked_rows(group, rows)
 
 
 def capture_inputs(rows):

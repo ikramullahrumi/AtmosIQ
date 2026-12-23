@@ -34,6 +34,15 @@ and agent activity. Incomplete issues have an explicit operational record.
 Local failure diagnostics identify the stage. Forecasts and activities
 already verified in Hopsworks remain durable across runners.
 
+The isolated store worker reports the failing stage, exception class and any
+available structured HTTP status or Hopsworks service code. A Feature Store
+failure also identifies the group and version. A fresh connection can report
+an inner authentication or store lookup failure. Query, response conversion,
+canonical record mismatch and incomplete durable readback have distinct
+stages. The worker suppresses unrestricted SDK output and exits on the first
+failure. A failed readback can follow a committed upsert. Inspect the existing
+rows before authorizing a repeat.
+
 ### Ledger recovery and retention
 
 The recovery worker checks a checkpoint in a temporary file beside the working

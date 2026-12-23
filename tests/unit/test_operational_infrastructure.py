@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from shutil import copytree
+from traceback import format_exception
 from types import SimpleNamespace
 
 import pandas as pd
@@ -281,6 +282,107 @@ def test_feature_schema_point_in_time_and_fresh_readback():
         store.checked_rows(store.CAPTURES, [{**before, "valid_time": ORIGIN - HOUR}])
 
 
+def sdk_failure(module, function):
+    namespace = {"__name__": module}
+    exec(f"def {function}(*args, **kwargs):\n    raise OSError('private SDK text')", namespace)
+    return namespace[function]
+
+
+@pytest.mark.parametrize(
+    ("operation", "stage", "cause"),
+    [
+        ("lookup", "feature_group_lookup", "OSError"),
+        ("creation", "feature_group_creation", "OSError"),
+        ("sdk_schema", "schema_validation", "OSError"),
+        ("frame", "schema_validation", "OSError"),
+        ("upsert", "upsert_execution", "OSError"),
+        ("reconnect", "fresh_connection", "OSError"),
+        ("relookup", "feature_group_lookup", "LookupError"),
+        ("read", "readback_query", "OSError"),
+        ("normalize", "response_normalization", "KeyError"),
+    ],
+)
+def test_hosted_sample_failure_stages(monkeypatch, operation, stage, cause):
+    issue = issue_at()
+    row = capture_row(issue, issue.cutoff)
+    backend = FeatureStore()
+    table = Table(store.CAPTURES)
+    backend.tables[store.CAPTURES.name] = table
+    fail = sdk_failure("fixture", "fail")
+    frame = store.make_frame
+
+    def fresh():
+        return backend
+
+    if operation == "lookup":
+        monkeypatch.setattr(backend, "get_or_create_feature_group", fail)
+    elif operation == "creation":
+        monkeypatch.setattr(
+            table,
+            "insert",
+            sdk_failure("hsfs.core.feature_group_engine", "_save_feature_group_metadata"),
+        )
+    elif operation == "sdk_schema":
+        monkeypatch.setattr(table, "insert", sdk_failure("hsfs.fixture", "_validate_schema"))
+    elif operation == "frame":
+        frame = fail
+    elif operation == "upsert":
+        monkeypatch.setattr(table, "insert", fail)
+    elif operation == "reconnect":
+        fresh = fail
+    elif operation == "relookup":
+        monkeypatch.setattr(backend, "get_feature_group", lambda **_: None)
+    elif operation == "read":
+        monkeypatch.setattr(table, "read", fail)
+    elif operation == "normalize":
+        monkeypatch.setattr(table, "read", lambda **_: pd.DataFrame())
+    with pytest.raises(store.StoreFailure) as error:
+        store.publish_sample(backend, store.CAPTURES, [row], frame, fresh_store=fresh)
+    diagnostic = str(error.value)
+    assert error.value.stage == stage
+    assert f"exception={cause}" in diagnostic
+    assert "group=lahore_operational_captures version=1" in diagnostic
+    assert "private SDK text" not in "".join(format_exception(error.value))
+    expected_writes = int(operation in {"reconnect", "relookup", "read", "normalize"})
+    assert table.upserts == expected_writes
+
+
+@pytest.mark.parametrize(
+    ("change", "stage"),
+    [
+        ("missing", "durable_readback"),
+        ("duplicate", "canonical_validation"),
+        ("provenance", "canonical_validation"),
+        ("timestamp", "canonical_validation"),
+    ],
+)
+def test_durable_readback_rejects_changed_records(monkeypatch, change, stage):
+    issue = issue_at()
+    row = capture_row(issue, issue.cutoff)
+    backend = FeatureStore()
+    table = Table(store.CAPTURES)
+    backend.tables[store.CAPTURES.name] = table
+
+    def read(**kwargs):
+        batch = list(table.rows.values())
+        match change:
+            case "missing":
+                batch = []
+            case "duplicate":
+                batch *= 2
+            case "provenance":
+                batch[0] = {**batch[0], "capture_id": "different-source-record"}
+            case "timestamp":
+                batch[0] = {**batch[0], "available_at": issue.cutoff + timedelta(microseconds=1)}
+        return pd.DataFrame(batch, columns=store.CAPTURES.columns)
+
+    monkeypatch.setattr(table, "read", read)
+    with pytest.raises(ValueError) as error:
+        store.publish_sample(backend, store.CAPTURES, [row], store.make_frame)
+    assert error.value.stage == stage
+    assert "exception=ValueError" in str(error.value)
+
+
 def test_hosted_ledger_fixture_publishes_marker_after_rows(tmp_path):
     ledger = Ledger(tmp_path / "ledger.sqlite")
     issue = issue_at()
@@ -420,10 +522,11 @@ def test_hosted_owner_gate_and_secret_safe_failure(monkeypatch, capsys):
         raise Exception(kwargs["api_key_value"])
 
     monkeypatch.setitem(sys.modules, "hopsworks", SimpleNamespace(login=fail))
-    with pytest.raises(RuntimeError, match="connection failed") as error:
+    with pytest.raises(RuntimeError, match="stage=authentication exception=Exception") as error:
         store.hosted_project()
-    assert "fixture-do-not-echo" not in str(error.value)
+    assert "fixture-do-not-echo" not in "".join(format_exception(error.value))
     assert error.value.__cause__ is None
+    assert isinstance(error.value.__context__, Exception)
     assert operations.main(["feature-smoke", "--capture", "missing"]) == 1
     assert "confirmed project" in capsys.readouterr().err
 
@@ -435,9 +538,19 @@ def test_completed_cli_workflow_replays_from_ledger_without_capture_access(tmp_p
     capture_path = tmp_path / "unavailable-capture-directory"
     monkeypatch.setattr(operations, "local_captures", lambda _: forecast_fixture(issue))
     command = [
-        "forecast", "--issue", time_key(issue.issue), "--cutoff", time_key(issue.cutoff),
-        "--portfolio-version", manifest.version, "--ledger", str(path), "--captures",
-        str(capture_path), "--run-id", "cli-fixture",
+        "forecast",
+        "--issue",
+        time_key(issue.issue),
+        "--cutoff",
+        time_key(issue.cutoff),
+        "--portfolio-version",
+        manifest.version,
+        "--ledger",
+        str(path),
+        "--captures",
+        str(capture_path),
+        "--run-id",
+        "cli-fixture",
     ]
     approved = [arg for field in OUTPUTS for arg in ("--provider-fallback", field)]
     assert operations.main(command + approved) == 0
