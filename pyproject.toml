@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atmosiq"
+version = "0.1.0"
+description = "Lahore environmental data collection and forecasting"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = ["tzdata==2026.6"]
+
+[project.optional-dependencies]
+dev = ["pytest==8.4.2", "ruff==0.11.13"]
+analysis = ["matplotlib==3.10.8"]
+forecast = ["statsmodels==0.15.0", "numpy==2.5.5", "scipy==1.18.1", "pandas==3.1.2"]
+forest = ["scikit-learn==1.10.0", "joblib==1.5.3", "psutil==7.2.2", "numpy==2.5.5", "scipy==1.18.1"]
+lstm = ["torch==2.15.0+cpu", "numpy==2.5.5", "scikit-learn==1.10.0", "psutil==7.2.2"]
+explain = ["shap==0.54.1"]
+store = ["hopsworks[python]==5.2.1", "pandas>=2.2"]
+agents = ["langgraph==1.0.10", "langsmith==0.16.12"]
+dashboard = ["streamlit==1.68.0", "plotly==7.2.0", "pandas>=2.2,<4"]
+
+[project.scripts]
+atmosiq = "atmosiq.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]

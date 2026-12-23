@@ -1,0 +1,5 @@
+hopsworks[python]==5.2.1
+numpy==2.4.6
+pandas==2.3.3
+tzdata==2026.6
+pytest==8.4.2
