@@ -487,6 +487,44 @@ def _lookup_group(store, group):
     return remote
 
 
+def _readback_window(group, rows):
+    stamps = [row[group.event_time] for row in rows]
+    return {
+        "start_time": min(stamps) - timedelta(seconds=1),
+        "end_time": max(stamps) + timedelta(seconds=1),
+    }
+
+
+def _verify_rows(group, checked, saved, *, exact=False):
+    normalized = _normalized_rows(saved, group)
+    columns = group.primary_key
+    expected = {tuple(row[name] for name in columns): row for row in checked}
+    returned = {}
+    with _store_stage("canonical_validation", group):
+        for row in normalized:
+            key = tuple(row[name] for name in columns)
+            if key not in expected:
+                if exact:
+                    raise StoreValidationFailure(
+                        "canonical_validation", ValueError(), group, "unexpected sample"
+                    )
+                continue
+            invalid = any(
+                value is not None and not _matches_type(group.columns[name], value)
+                for name, value in row.items()
+            )
+            if invalid or key in returned or row != expected[key]:
+                raise StoreValidationFailure(
+                    "canonical_validation", ValueError(), group, "duplicate or altered sample"
+                )
+            returned[key] = row
+    if returned.keys() != expected.keys():
+        raise StoreValidationFailure(
+            "durable_readback", ValueError(), group, "missing expected samples"
+        )
+    return list(returned.values())
+
+
 def publish_sample(
     store, group: Group, rows: list[dict], make_frame, *, fresh_store=None, verify_repeat=False
 ) -> dict:
@@ -509,41 +547,17 @@ def publish_sample(
     for _ in range(writes):
         with _store_stage("upsert_execution", group):
             remote.insert(frame, operation="upsert", write_options={"wait_for_job": True})
-    stamps = [row[group.event_time] for row in checked]
     if fresh_store is not None:
         with _store_stage("fresh_connection", group):
             reader = fresh_store()
         remote = _lookup_group(reader, group)
     with _store_stage("readback_query", group):
-        saved = remote.read(
-            start_time=min(stamps) - timedelta(seconds=1),
-            end_time=max(stamps) + timedelta(seconds=1),
-        )
-    normalized = _normalized_rows(saved, group)
-    columns = group.primary_key
-    expected = {tuple(row[name] for name in columns): row for row in checked}
-    returned = set()
-    with _store_stage("canonical_validation", group):
-        for row in normalized:
-            key = tuple(row[name] for name in columns)
-            if key in expected:
-                invalid = any(
-                    value is not None and not _matches_type(group.columns[name], value)
-                    for name, value in row.items()
-                )
-                if invalid or key in returned or row != expected[key]:
-                    raise StoreValidationFailure(
-                        "canonical_validation", ValueError(), group, "duplicate or altered sample"
-                    )
-                returned.add(key)
-    if returned != expected.keys():
-        raise StoreValidationFailure(
-            "durable_readback", ValueError(), group, "missing expected samples"
-        )
+        saved = remote.read(**_readback_window(group, checked))
+    verified = _verify_rows(group, checked, saved)
     return {
         "group": group.name,
         "version": group.version,
-        "sample_keys": len(expected),
+        "sample_keys": len(verified),
         "verified_upserts": writes,
     }
 
@@ -595,6 +609,40 @@ def hosted_feature_store():
     project = hosted_project()
     with _store_stage("feature_store_lookup"):
         return project.get_feature_store()
+
+
+def read_capture_rows(slot, checked):
+    """Verify one capture through the smoke event window and the full issue scope."""
+    group = CAPTURES
+    with _store_stage("fresh_connection", group):
+        store = hosted_feature_store()
+    remote = _lookup_group(store, group)
+    with _store_stage("schema_validation", group):
+        sdk_types = {
+            name: "double" if kind == "float" else kind for name, kind in group.columns.items()
+        }
+        fields = {feature.name: feature.type for feature in remote.features}
+        if (
+            (remote.name, remote.version) != (group.name, group.version)
+            or tuple(remote.primary_key) != group.primary_key
+            or remote.event_time != group.event_time
+            or fields != sdk_types
+            or remote.time_travel_format != "DELTA"
+            or remote.online_enabled
+            or remote.stream
+            or remote.partition_key
+        ):
+            raise StoreValidationFailure(
+                "schema_validation", ValueError(), group, "capture group metadata mismatch"
+            )
+    window = _readback_window(group, checked)
+    options = {"arrow_flight_config": {"timeout": 35}}
+    for bounds in (window, {}):
+        with _store_stage("readback_query", group):
+            query = remote.filter(remote.get_feature("issue_hour") == slot).limit(len(checked) + 1)
+            saved = query.read(read_options=options, **bounds)
+        verified = _verify_rows(group, checked, saved, exact=True)
+    return verified
 
 
 def hosted_samples(groups, *, verify_repeat=False):
