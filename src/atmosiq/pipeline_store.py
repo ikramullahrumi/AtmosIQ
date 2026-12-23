@@ -2,13 +2,18 @@
 
 import argparse
 import json
+import logging
+import os
 import re
+from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from atmosiq.feature_store import (
     Group,
+    StoreFailure,
+    exception_context,
     hosted_project,
     hosted_samples,
     ledger_sample,
@@ -195,6 +200,42 @@ def publish_markers(dataset, handoff):
     return hosted_samples(groups)
 
 
+def _run_command(args):
+    dataset = Dataset(args.dataset, lambda: hosted_project().get_dataset_api())
+    if args.command == "get":
+        return 0 if dataset.get(args.identity, args.path) else 3
+    if args.command == "put":
+        dataset.put(args.identity, args.path, args.checksum)
+    elif args.command == "recover":
+        recover(dataset, args.slot, args.root, args.ledger, args.hours)
+    elif args.command in ("features", "smoke"):
+        from atmosiq.operations import hosted_features
+
+        capture_bundle(args.path)
+        hosted_features(args.path, verify_repeat=args.command == "smoke")
+    elif args.command == "check":
+        from atmosiq.operations import hosted_features
+
+        with TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            data = root / "capture.json"
+            if not dataset.get(key(args.slot, "capture.json"), data):
+                raise ValueError("verified capture is required for the hosted smoke test")
+            marker = restore_capture(root, args.slot, json.loads(data.read_bytes()))
+            handoff = None
+            if dataset.get(key(args.slot, "handoff.json"), data):
+                handoff = json.loads(data.read_bytes())
+                validate_handoff(handoff, args.slot)
+            hosted_features(marker, verify_repeat=True)
+            if handoff is not None:
+                publish_issue(handoff, verify_repeat=True)
+    elif args.command == "issue":
+        publish_issue(json.loads(args.path.read_bytes()))
+    elif args.command == "issue-marker":
+        publish_markers(dataset, json.loads(args.path.read_bytes()))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", required=True)
@@ -219,45 +260,26 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command not in ("get", "recover") and not args.owner_confirmed:
         parser.error("hosted writes require confirmed owner authorization")
-    dataset = Dataset(args.dataset, lambda: hosted_project().get_dataset_api())
+    previous_logging = logging.root.manager.disable
     try:
-        if args.command == "get":
-            return 0 if dataset.get(args.identity, args.path) else 3
-        if args.command == "put":
-            dataset.put(args.identity, args.path, args.checksum)
-        elif args.command == "recover":
-            recover(dataset, args.slot, args.root, args.ledger, args.hours)
-        elif args.command in ("features", "smoke"):
-            from atmosiq.operations import hosted_features
-
-            capture_bundle(args.path)
-            hosted_features(args.path, verify_repeat=args.command == "smoke")
-        elif args.command == "check":
-            from atmosiq.operations import hosted_features
-
-            with TemporaryDirectory() as scratch:
-                root = Path(scratch)
-                data = root / "capture.json"
-                if not dataset.get(key(args.slot, "capture.json"), data):
-                    raise ValueError("verified capture is required for the hosted smoke test")
-                marker = restore_capture(root, args.slot, json.loads(data.read_bytes()))
-                handoff = None
-                if dataset.get(key(args.slot, "handoff.json"), data):
-                    handoff = json.loads(data.read_bytes())
-                    validate_handoff(handoff, args.slot)
-                hosted_features(marker, verify_repeat=True)
-                if handoff is not None:
-                    publish_issue(handoff, verify_repeat=True)
-        elif args.command == "issue":
-            publish_issue(json.loads(args.path.read_bytes()))
-        elif args.command == "issue-marker":
-            publish_markers(dataset, json.loads(args.path.read_bytes()))
+        # The SDK can print URLs or log exceptions before returning control to the CLI.
+        logging.disable(logging.CRITICAL)
+        with (
+            open(os.devnull, "w", encoding="utf-8") as sink,
+            redirect_stdout(sink),
+            redirect_stderr(sink),
+        ):
+            return _run_command(args)
     except CheckpointError as exc:
         parser.exit(1, f"ledger_checkpoint:{exc.reason}\n")
     except Exception as exc:
-        # SDK exceptions can contain endpoints or secret-bearing response text.
-        parser.exit(1, f"Hosted pipeline {args.command} failed ({type(exc).__name__}).\n")
-    return 0
+        slot = f" slot={args.slot.isoformat()}" if hasattr(args, "slot") else ""
+        stage = "" if isinstance(exc, StoreFailure) else "stage=pipeline_command "
+        parser.exit(
+            1, f"Hosted pipeline {args.command} failed{slot} {stage}{exception_context(exc)}\n"
+        )
+    finally:
+        logging.disable(previous_logging)
 
 
 if __name__ == "__main__":
