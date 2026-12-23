@@ -1,0 +1,56 @@
+name: Lahore capture readback
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmed:
+        description: Owner authorization for read-only verification
+        type: boolean
+        required: true
+        default: false
+      slot:
+        description: Approved UTC capture slot
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atmosiq-hosted-lahore
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      inputs.confirmed && inputs.slot == '2026-12-23T03:00:00Z'
+    runs-on: ubuntu-latest
+    environment: atmosiq-operations
+    timeout-minutes: 25
+    env:
+      REQUESTED_SLOT: ${{ inputs.slot }}
+      HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
+      HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
+      PIPELINE_DATASET: ${{ vars.ATMOSIQ_PIPELINE_DATASET }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install the locked store environment
+        run: |
+          python -m venv .store
+          .store/bin/python -m pip install --require-hashes -r requirements/store-linux.txt
+          .store/bin/python -m pip install --no-deps --no-build-isolation -e .
+          .store/bin/python -m pip check
+      - name: Verify the existing capture records
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_SMOKE_API_KEY }}
+        run: |
+          set -euo pipefail
+          .store/bin/python -m atmosiq.pipeline_store --dataset "$PIPELINE_DATASET" \
+            --owner-confirmed verify-capture "$REQUESTED_SLOT" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf '\nVerified readback at release %s.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

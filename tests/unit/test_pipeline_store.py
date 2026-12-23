@@ -1,13 +1,22 @@
+import json
 import logging
 import sys
+from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
+import yaml
+from test_operational import clock_after, fixture_fetch
 
 from atmosiq import feature_store, pipeline_store
+from atmosiq.ingestion import operational
+from atmosiq.mlops import capture_bundle, key
 from atmosiq.pipeline_store import Dataset
+from atmosiq.publication import canonical
+from atmosiq.time import HOUR, timestamp
 
 
 class FakeDataset:
@@ -124,3 +133,242 @@ def test_worker_read_success_and_absence_keep_exit_codes(tmp_path, monkeypatch, 
     assert pipeline_store.main(args) == 0
     assert destination.read_bytes() == b"fixture"
     assert not capsys.readouterr().err
+
+
+@pytest.fixture
+def approved_capture(tmp_path, monkeypatch):
+    slot = timestamp(pipeline_store.READBACK_SLOT)
+    monkeypatch.setattr(operational, "fetch_hourly", fixture_fetch)
+    operational.collect_hour(tmp_path, scheduled=slot, clock=clock_after(slot))
+    marker = tmp_path / slot.strftime("%Y%m%dT%HZ") / "issue.json"
+    data = canonical(capture_bundle(marker))
+    group = feature_store.CAPTURES
+    rows = feature_store.checked_rows(
+        group, feature_store.raw_at_issue(marker, include_horizons=True)
+    )
+    assert len(rows) == 225
+    frame = feature_store.make_frame(rows, group.columns)
+    for name, kind in group.columns.items():
+        if kind == "timestamp":
+            frame[name] = frame[name].dt.tz_localize(None).astype("datetime64[us]")
+    monkeypatch.setenv("HOPSWORKS_HOST", pipeline_store.READBACK_HOST)
+    monkeypatch.setenv("HOPSWORKS_PROJECT", pipeline_store.READBACK_PROJECT)
+    monkeypatch.setenv("HOPSWORKS_API_KEY", "fixture-key")
+    monkeypatch.setattr(pipeline_store, "CAPTURE_SIZE", len(data))
+    monkeypatch.setattr(pipeline_store, "CAPTURE_SHA256", sha256(data).hexdigest())
+    monkeypatch.setattr(
+        pipeline_store, "CAPTURE_ROWS_SHA256", pipeline_store._capture_rows_digest(rows)
+    )
+    return slot, data, frame
+
+
+class IssueHour:
+    def __eq__(self, slot):
+        return ("issue_hour", slot)
+
+
+@pytest.mark.parametrize(
+    ("failure", "stage", "message", "queries"),
+    [
+        (None, None, None, 2),
+        ("missing", "durable_readback", "missing expected samples", 1),
+        ("duplicate", "canonical_validation", "duplicate or altered sample", 1),
+        ("timestamp", "canonical_validation", "duplicate or altered sample", 1),
+        ("provenance", "canonical_validation", "duplicate or altered sample", 1),
+        ("extra", "canonical_validation", "unexpected sample", 2),
+        ("schema", "schema_validation", "capture group metadata mismatch", 0),
+        ("integrity", "capture_integrity", "capture SHA-256 mismatch", 0),
+        ("query_error", "readback_query", "exception=TimeoutError", 1),
+    ],
+)
+def test_verify_capture_is_read_only(
+    approved_capture, monkeypatch, capsys, failure, stage, message, queries
+):
+    slot, blob, frame = approved_capture
+    group = feature_store.CAPTURES
+    remote_path = f"{pipeline_store.READBACK_DATASET}/{key(slot, 'capture.json')}"
+    calls = []
+    windows = []
+    private = "fixture-key https://example.invalid/?signature=private"
+
+    def get(path):
+        assert path == remote_path
+        calls.append("metadata")
+        return {"attributes": {"size": str(len(blob))}}
+
+    def download(path, *, local_path, overwrite):
+        assert path == remote_path and not overwrite
+        calls.append("download")
+        saved = Path(local_path)
+        saved.write_bytes(b"?" + blob[1:] if failure == "integrity" else blob)
+        return saved
+
+    def read(*, read_options, **window):
+        windows.append(window)
+        assert read_options == {"arrow_flight_config": {"timeout": 35}}
+        if failure == "query_error":
+            print(private)
+            raise TimeoutError(private)
+        if failure == "missing":
+            return frame.iloc[:-1]
+        if failure == "duplicate":
+            return pd.concat([frame, frame.iloc[:1]], ignore_index=True)
+        modified = frame.copy()
+        if failure == "timestamp":
+            modified.loc[0, "available_at"] += timedelta(microseconds=1)
+        elif failure == "provenance":
+            modified.loc[0, "capture_id"] = "fixture-other-source"
+        elif failure == "extra" and not window:
+            extra = frame.iloc[:1].copy()
+            extra["valid_time"] += 25 * HOUR
+            modified = pd.concat([frame, extra], ignore_index=True)
+        return modified
+
+    def limit(count):
+        assert count == 226
+        return SimpleNamespace(read=read)
+
+    def filter_rows(predicate):
+        assert predicate == ("issue_hour", slot)
+        return SimpleNamespace(limit=limit)
+
+    def feature(name):
+        assert name == "issue_hour"
+        return IssueHour()
+
+    remote = SimpleNamespace(
+        name=group.name,
+        version=group.version,
+        features=[
+            SimpleNamespace(name=name, type="double" if kind == "float" else kind)
+            for name, kind in group.columns.items()
+        ],
+        primary_key=group.primary_key,
+        event_time=group.event_time,
+        time_travel_format="HUDI" if failure == "schema" else "DELTA",
+        online_enabled=False,
+        stream=False,
+        partition_key=[],
+        get_feature=feature,
+        filter=filter_rows,
+    )
+
+    def get_group(*, name, version):
+        assert (name, version) == (group.name, 1)
+        calls.append("feature_group")
+        return remote
+
+    def login(**options):
+        assert options == {
+            "project": pipeline_store.READBACK_PROJECT,
+            "api_key_value": "fixture-key",
+            "hostname_verification": True,
+            "engine": "python",
+            "host": pipeline_store.READBACK_HOST,
+        }
+        if not calls:
+            calls.append("capture_connection")
+            return SimpleNamespace(
+                name=pipeline_store.READBACK_PROJECT,
+                get_dataset_api=lambda: SimpleNamespace(get=get, download=download),
+            )
+        assert calls == ["capture_connection", "metadata", "download"]
+        calls.append("fresh_connection")
+        return SimpleNamespace(
+            get_feature_store=lambda: SimpleNamespace(get_feature_group=get_group)
+        )
+
+    def reject_write(*args, **kwargs):
+        pytest.fail("Read-only verification entered a write path")
+
+    monkeypatch.setitem(sys.modules, "hopsworks", SimpleNamespace(login=login))
+    monkeypatch.setattr(Dataset, "put", reject_write)
+    monkeypatch.setattr(pipeline_store, "publish_issue", reject_write)
+    monkeypatch.setattr(pipeline_store, "publish_markers", reject_write)
+    monkeypatch.setattr(feature_store, "publish_sample", reject_write)
+    args = [
+        "--dataset",
+        pipeline_store.READBACK_DATASET,
+        "--owner-confirmed",
+        "verify-capture",
+        pipeline_store.READBACK_SLOT,
+    ]
+    if failure:
+        with pytest.raises(SystemExit) as stop:
+            pipeline_store.main(args)
+        assert stop.value.code == 1
+        output = capsys.readouterr()
+        assert not output.out and private not in output.err
+        assert f"stage={stage}" in output.err and message in output.err
+    else:
+        assert pipeline_store.main(args) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["verified_rows"] == report["expected_rows"] == 225
+        assert report["canonical_sha256"] == pipeline_store.CAPTURE_ROWS_SHA256
+        assert report["timestamps_verified"] and report["provenance_verified"]
+        assert all(
+            report[name] == 0
+            for name in ("hosted_writes", "duplicate_rows", "missing_rows", "unexpected_rows")
+        )
+    assert len(windows) == queries
+    assert calls == ["capture_connection", "metadata", "download"] + (
+        [] if failure == "integrity" else ["fresh_connection", "feature_group"]
+    )
+    if queries:
+        assert windows[0] == {
+            "start_time": slot - timedelta(seconds=1),
+            "end_time": slot + 24 * HOUR + timedelta(seconds=1),
+        }
+    if queries == 2:
+        assert windows[1] == {}
+
+
+@pytest.mark.parametrize(
+    ("target", "slot", "confirmed"),
+    [
+        (pipeline_store.READBACK_DATASET, "2026-12-23T03:00:00+00:00", True),
+        (pipeline_store.READBACK_DATASET, "2026-12-23T04:00:00Z", True),
+        (pipeline_store.READBACK_DATASET, pipeline_store.READBACK_SLOT, False),
+        ("Resources/another-project", pipeline_store.READBACK_SLOT, True),
+    ],
+)
+def test_verify_capture_rejects_unapproved_scope(monkeypatch, target, slot, confirmed):
+    def reject_connection():
+        pytest.fail("Unapproved verification tried to connect")
+
+    monkeypatch.setattr(pipeline_store, "hosted_project", reject_connection)
+    args = ["--dataset", target, "verify-capture", slot]
+    if confirmed:
+        args.insert(2, "--owner-confirmed")
+    with pytest.raises(SystemExit) as stop:
+        pipeline_store.main(args)
+    assert stop.value.code != 0
+
+
+def test_readback_workflow_guards_and_dispatch_command():
+    path = Path(__file__).resolve().parents[2] / ".github/workflows/verify-capture.yml"
+    workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    assert workflow["on"]["workflow_dispatch"]["inputs"]["confirmed"]["default"] == "false"
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["concurrency"] == {
+        "group": "atmosiq-hosted-lahore",
+        "cancel-in-progress": "false",
+    }
+    assert set(workflow["jobs"]) == {"verify"}
+    job = workflow["jobs"]["verify"]
+    assert {clause.strip() for clause in job["if"].split("&&")} == {
+        "github.event_name == 'workflow_dispatch'",
+        "github.ref == 'refs/heads/main'",
+        "inputs.confirmed",
+        f"inputs.slot == '{pipeline_store.READBACK_SLOT}'",
+    }
+    assert job["runs-on"] == "ubuntu-latest" and job["environment"] == "atmosiq-operations"
+    assert job["timeout-minutes"] == "25"
+    checkout, python, install, verify = job["steps"]
+    assert checkout["with"]["persist-credentials"] == "false"
+    assert python["with"]["python-version"] == "3.13"
+    assert "--require-hashes -r requirements/store-linux.txt" in install["run"]
+    assert verify["env"] == {"HOPSWORKS_API_KEY": "${{ secrets.HOPSWORKS_SMOKE_API_KEY }}"}
+    assert 'atmosiq.pipeline_store --dataset "$PIPELINE_DATASET"' in verify["run"]
+    assert '--owner-confirmed verify-capture "$REQUESTED_SLOT"' in verify["run"]

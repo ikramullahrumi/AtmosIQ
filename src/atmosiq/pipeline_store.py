@@ -9,14 +9,21 @@ from contextlib import redirect_stderr, redirect_stdout
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 from atmosiq.feature_store import (
+    CAPTURES,
     Group,
     StoreFailure,
+    StoreValidationFailure,
+    _store_stage,
+    checked_rows,
     exception_context,
     hosted_project,
     hosted_samples,
     ledger_sample,
+    raw_at_issue,
+    read_capture_rows,
 )
 from atmosiq.ledger_checkpoint import MAX_CHECKPOINT, CheckpointError, restore_ledger
 from atmosiq.mlops import capture_bundle, key, publication_result, restore_capture, validate_handoff
@@ -25,6 +32,14 @@ from atmosiq.time import HOUR, timestamp
 
 ROOT = re.compile(r"Resources/[a-zA-Z0-9_-]{1,48}")
 KEY = re.compile(r"[0-9]{8}T[0-9]{2}Z/[a-z.]{3,24}")
+READBACK_SLOT = "2026-12-23T03:00:00Z"
+READBACK_DATASET = "Resources/atmosiq-pilot"
+READBACK_PROJECT = "atmosiq_pilot"
+READBACK_HOST = "eu-west.cloud.hopsworks.ai"
+CAPTURE_SIZE = 53686
+CAPTURE_SHA256 = "11b2e3e45cfebfbd276ea483f665cb04aeb3324e0d73a6ebb51fdfc2c01f2ca6"
+CAPTURE_ROWS = 225
+CAPTURE_ROWS_SHA256 = "1eeb47acaf7d98c5608bb1aa24833f6bf08381314ce2282fcdb06e7e90354484"
 ACTIVITY = Group(
     "lahore_agent_activity",
     1,
@@ -200,7 +215,105 @@ def publish_markers(dataset, handoff):
     return hosted_samples(groups)
 
 
+def _readback_slot(value):
+    if value != READBACK_SLOT:
+        raise argparse.ArgumentTypeError("Supply the exact approved UTC slot")
+    return timestamp(value)
+
+
+def _capture_rows_digest(rows):
+    import pandas as pd
+
+    ordered = sorted(rows, key=lambda row: tuple(row[name] for name in CAPTURES.primary_key))
+    normalized = []
+    for row in ordered:
+        values = dict(row)
+        for name, kind in CAPTURES.columns.items():
+            value = row[name]
+            if value is not None and kind == "timestamp":
+                values[name] = pd.Timestamp(value).isoformat(timespec="nanoseconds")
+            elif value is not None and kind == "float":
+                values[name] = float(value)
+        normalized.append(values)
+    return sha256(canonical(normalized)).hexdigest()
+
+
+def verify_capture(dataset, slot):
+    started = monotonic()
+    if (
+        dataset != READBACK_DATASET
+        or slot != timestamp(READBACK_SLOT)
+        or os.getenv("HOPSWORKS_HOST") != READBACK_HOST
+        or os.getenv("HOPSWORKS_PROJECT") != READBACK_PROJECT
+    ):
+        raise StoreValidationFailure(
+            "verification_scope", ValueError(), CAPTURES, "approved pilot target and slot required"
+        )
+    remote = f"{dataset}/{key(slot, 'capture.json')}"
+    with _store_stage("capture_metadata", CAPTURES):
+        project = hosted_project()
+        if project.name != READBACK_PROJECT:
+            raise StoreValidationFailure(
+                "verification_scope", ValueError(), CAPTURES, "authenticated project mismatch"
+            )
+        api = project.get_dataset_api()
+        if int(api.get(remote)["attributes"]["size"]) != CAPTURE_SIZE:
+            raise StoreValidationFailure(
+                "capture_metadata", ValueError(), CAPTURES, "remote capture size mismatch"
+            )
+    with TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        target = (root / "capture.json").resolve()
+        with _store_stage("capture_download", CAPTURES):
+            saved = Path(api.download(remote, local_path=str(target), overwrite=False)).resolve()
+            if saved != target or saved.stat().st_size != CAPTURE_SIZE:
+                raise ValueError("Unexpected downloaded capture path or size")
+            blob = saved.read_bytes()
+        with _store_stage("capture_integrity", CAPTURES):
+            if sha256(blob).hexdigest() != CAPTURE_SHA256:
+                raise StoreValidationFailure(
+                    "capture_integrity", ValueError(), CAPTURES, "capture SHA-256 mismatch"
+                )
+        with _store_stage("capture_provenance", CAPTURES):
+            marker = restore_capture(root, slot, json.loads(blob))
+            rows = raw_at_issue(marker, include_horizons=True)
+            expected = checked_rows(CAPTURES, rows)
+            if (
+                len(rows) != CAPTURE_ROWS
+                or len(expected) != CAPTURE_ROWS
+                or _capture_rows_digest(expected) != CAPTURE_ROWS_SHA256
+            ):
+                raise StoreValidationFailure(
+                    "capture_provenance", ValueError(), CAPTURES, "canonical capture rows mismatch"
+                )
+    verified = read_capture_rows(slot, expected)
+    with _store_stage("durable_readback", CAPTURES):
+        digest = _capture_rows_digest(verified)
+        if digest != CAPTURE_ROWS_SHA256:
+            raise StoreValidationFailure(
+                "durable_readback", ValueError(), CAPTURES, "verified row SHA-256 mismatch"
+            )
+    return {
+        "slot": READBACK_SLOT,
+        "group": CAPTURES.name,
+        "version": CAPTURES.version,
+        "expected_rows": CAPTURE_ROWS,
+        "verified_rows": len(verified),
+        "capture_sha256": CAPTURE_SHA256,
+        "canonical_sha256": digest,
+        "timestamps_verified": True,
+        "provenance_verified": True,
+        "duplicate_rows": 0,
+        "missing_rows": 0,
+        "unexpected_rows": 0,
+        "hosted_writes": 0,
+        "elapsed_seconds": round(monotonic() - started, 3),
+    }
+
+
 def _run_command(args):
+    if args.command == "verify-capture":
+        return verify_capture(args.dataset, args.slot)
     dataset = Dataset(args.dataset, lambda: hosted_project().get_dataset_api())
     if args.command == "get":
         return 0 if dataset.get(args.identity, args.path) else 3
@@ -255,10 +368,14 @@ def main(argv=None):
     recovery.add_argument("hours", type=int)
     probe = subcommands.add_parser("check")
     probe.add_argument("slot", type=timestamp)
+    verifier = subcommands.add_parser("verify-capture")
+    verifier.add_argument("slot", type=_readback_slot)
     for command in ("features", "issue", "issue-marker", "smoke"):
         subcommands.add_parser(command).add_argument("path", type=Path)
     args = parser.parse_args(argv)
     if args.command not in ("get", "recover") and not args.owner_confirmed:
+        if args.command == "verify-capture":
+            parser.error("read-only qualification requires confirmed owner authorization")
         parser.error("hosted writes require confirmed owner authorization")
     previous_logging = logging.root.manager.disable
     try:
@@ -269,7 +386,11 @@ def main(argv=None):
             redirect_stdout(sink),
             redirect_stderr(sink),
         ):
-            return _run_command(args)
+            result = _run_command(args)
+        if isinstance(result, dict):
+            print(json.dumps(result, sort_keys=True))
+            return 0
+        return result
     except CheckpointError as exc:
         parser.exit(1, f"ledger_checkpoint:{exc.reason}\n")
     except Exception as exc:

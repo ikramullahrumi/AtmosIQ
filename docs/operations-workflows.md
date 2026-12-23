@@ -2,9 +2,8 @@
 
 ## Controlled qualification on the default branch
 
-This release adds a protected, one-slot Feature Store smoke. The only
-operational Actions entry point on `main` is the manual **Lahore qualification
-smoke** workflow. It requires `confirmed=true`, the exact UTC hour of a verified
+The manual **Lahore qualification smoke** workflow runs a protected, one-slot
+Feature Store smoke on `main`. It requires `confirmed=true`, the exact UTC hour of a verified
 capture, and approval from the required reviewer in `atmosiq-operations`.
 The environment allows the `main` branch and disables administrator bypass.
 The project owner is the reviewer for this single-owner pilot. The operational
@@ -32,6 +31,15 @@ readback as a stop condition. Stop dispatches, reject pending approvals and
 cancel an affected run. Preserve verified objects and evidence. Restore only
 from an approved immutable checkpoint in a fresh runner, and use a reviewed
 disabling or revert PR for release rollback. Public deployment remains on hold.
+
+The separate **Lahore capture readback** workflow verifies the existing 225
+rows in `lahore_operational_captures` v1 for `2026-12-23T03:00:00Z`. It requires
+the same protected review and an explicit dispatch confirmation. The verifier
+checks the original capture digest, opens a fresh Feature Store connection,
+and checks the exact issue both with the original smoke time bounds and across
+the whole issue. It emits a sanitized receipt with matching counts and checksums.
+This path performs read-only dataset and Feature Store calls. Stop at 20 minutes
+if completion is unlikely. The runner stops at 25 minutes.
 
 The protected pipeline uses two independently hashed CPython 3.13 locks per
 platform. Matching Windows and Linux workflows install them separately. The
