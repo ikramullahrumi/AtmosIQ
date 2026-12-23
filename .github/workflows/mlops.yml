@@ -1,59 +1,36 @@
-name: Lahore operational pipeline
+name: Lahore qualification smoke
 
 on:
   workflow_dispatch:
     inputs:
-      task:
-        type: choice
-        required: true
-        options: [smoke, registry, hourly, daily, drift]
       confirmed:
-        description: Owner authorization for scoped hosted access
+        description: Owner authorization for the exact UTC slot
         type: boolean
+        required: true
         default: false
       slot:
-        description: Optional UTC ISO hour for recovery or scoped testing
+        description: Verified capture hour in UTC (YYYY-MM-DDTHH:00:00Z)
         type: string
-      live_llm:
-        description: Owner authorization for live LLM wording during a manual run
-        type: boolean
-        default: false
-      registry_run_id:
-        description: Approved Actions run containing the checksummed registry-candidates artifact
-        type: string
-  schedule:
-    - cron: '12 * * * *'
-    - cron: '43 3 * * *'
+        required: true
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: atmosiq-hosted-lahore
   cancel-in-progress: false
 
 jobs:
-  pipeline:
-    if: >-
-      (github.event_name == 'workflow_dispatch' && inputs.confirmed)
-      || (github.event_name == 'schedule' && vars.ATMOSIQ_ENABLE_OPERATIONAL == 'true'
-      && github.ref_name == github.event.repository.default_branch)
+  smoke:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirmed
     runs-on: ubuntu-latest
     environment: atmosiq-operations
     timeout-minutes: 25
     env:
+      REQUESTED_SLOT: ${{ inputs.slot }}
       HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
       HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
-      HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
       PIPELINE_DATASET: ${{ vars.ATMOSIQ_PIPELINE_DATASET }}
-      DATASET_PLAN: ${{ vars.ATMOSIQ_TRAINING_PLAN }}
-      MONITORING_KEY: ${{ vars.ATMOSIQ_MONITORING_KEY }}
-      DRIFT_ENABLED: ${{ vars.ATMOSIQ_ENABLE_DRIFT }}
-      REQUESTED_SLOT: ${{ inputs.slot }}
-      REQUESTED_TASK: ${{ inputs.task }}
-      CRON: ${{ github.event.schedule }}
-      PYTHONUNBUFFERED: '1'
     steps:
       - uses: actions/checkout@v5
         with:
@@ -61,107 +38,44 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - name: Install independent environments
-        run: |
-          python -m venv .forecast
-          python -m venv .store
-          .forecast/bin/python -m pip install --require-hashes -r requirements/forecast-linux.txt
-          .store/bin/python -m pip install --require-hashes -r requirements/store-linux.txt
-          .forecast/bin/python -m pip install --no-deps --no-build-isolation -e .
-          .store/bin/python -m pip install --no-deps --no-build-isolation -e .
-      - name: Fetch approved registry candidates
-        if: >-
-          (github.event_name == 'workflow_dispatch' && inputs.task == 'registry')
-          || (vars.ATMOSIQ_FORECAST_PACKAGE_RUN != ''
-          && (inputs.task == 'hourly' || github.event.schedule == '12 * * * *'))
-        uses: actions/download-artifact@v6
-        with:
-          name: registry-candidates
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.registry_run_id || vars.ATMOSIQ_FORECAST_PACKAGE_RUN }}
-          path: artifacts/staged-candidates
-      - name: Execute the selected operation
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPOSITORY: ${{ github.repository }}
-          GH_RUN_ID: ${{ github.run_id }}
-          MANUAL_LLM: ${{ inputs.live_llm }}
-          GROQ_MODEL: ${{ vars.GROQ_MODEL }}
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      - name: Validate slot and pilot target
         run: |
           set -euo pipefail
-          test -n "$HOPSWORKS_PROJECT" && test -n "$HOPSWORKS_API_KEY" && test -n "$PIPELINE_DATASET"
-          mkdir -p artifacts/operation
-          task="${REQUESTED_TASK:-hourly}"
-          if [ "$CRON" = '43 3 * * *' ]; then task=daily; fi
-          CREATED="$(gh api "repos/$GH_REPOSITORY/actions/runs/$GH_RUN_ID" --jq '.created_at')"
-          slot="${REQUESTED_SLOT:-$(date -u -d "$CREATED" '+%Y-%m-%dT%H:00:00Z')}"
-          case "$task" in
-            hourly)
-              args=()
-              if [ -n "$MONITORING_KEY" ]; then args+=(--monitoring-key "$MONITORING_KEY"); fi
-              if [ "$MANUAL_LLM" = true ]; then args+=(--live-llm); fi
-              if [ -d artifacts/staged-candidates/models ]; then
-                args+=(--packages artifacts/staged-candidates/models)
-                args+=(--comparison artifacts/staged-candidates/comparison)
-              fi
-              operation_exit=0
-              .forecast/bin/python -m atmosiq.mlops --slot "$slot" --work artifacts/operation \
-                --sdk-python .store/bin/python --dataset "$PIPELINE_DATASET" --owner-confirmed "${args[@]}" \
-                || operation_exit=$?
-              outcome=artifacts/operation/outcome.json
-              if [ -f "$outcome" ]; then
-                { echo '### Hourly operation'; echo; echo '```json'; cat "$outcome"; echo; echo '```'; } \
-                  >> "$GITHUB_STEP_SUMMARY"
-              else
-                echo 'Hourly operation stopped before a data outcome was recorded.' >> "$GITHUB_STEP_SUMMARY"
-              fi
-              if [ "$operation_exit" -ne 0 ]; then exit "$operation_exit"; fi
-              if [ "$DRIFT_ENABLED" = true ] && [ -f "$outcome" ] && .forecast/bin/python - "$outcome" <<'PY'
-          import json
-          import sys
-          from pathlib import Path
+          if [[ "$HOPSWORKS_HOST" != eu-west.cloud.hopsworks.ai ||
+                "$HOPSWORKS_PROJECT" != atmosiq_pilot ||
+                "$PIPELINE_DATASET" != Resources/atmosiq-pilot ]]; then
+            echo 'The configured Hopsworks target does not match the qualification pilot.' >&2
+            exit 1
+          fi
+          python - <<'PY'
+          import os
+          from datetime import UTC, datetime
 
-          outcome = json.loads(Path(sys.argv[1]).read_bytes())
-          sys.exit(not (
-              outcome["publication"] == "verified"
-              and outcome["forecast"] == "healthy"
-              and outcome["freshness"] == "fresh"
-          ))
+          value = os.environ["REQUESTED_SLOT"]
+          format = "%Y-%m-%dT%H:00:00Z"
+          try:
+              slot = datetime.strptime(value, format).replace(tzinfo=UTC)
+          except ValueError:
+              raise SystemExit("Supply an exact UTC slot as YYYY-MM-DDTHH:00:00Z.") from None
+          if slot.strftime(format) != value or slot > datetime.now(UTC):
+              raise SystemExit("Supply a canonical UTC slot at or before the current hour.")
           PY
-              then
-                .forecast/bin/python -m atmosiq.training_job --slot "$slot" --trigger drift \
-                  --sdk-python .store/bin/python --dataset "$PIPELINE_DATASET" \
-                  --plan-name "$DATASET_PLAN" --work artifacts/operation --owner-confirmed
-              elif [ "$DRIFT_ENABLED" = true ]; then
-                echo 'Drift request evaluation skipped. A verified healthy issue is required.' >> "$GITHUB_STEP_SUMMARY"
-              fi
-              ;;
-            daily|drift)
-              .forecast/bin/python -m atmosiq.training_job --slot "$slot" --trigger "$task" \
-                --sdk-python .store/bin/python --dataset "$PIPELINE_DATASET" \
-                --plan-name "$DATASET_PLAN" --work artifacts/operation --owner-confirmed
-              ;;
-            smoke)
-              .store/bin/python -m atmosiq.pipeline_store --dataset "$PIPELINE_DATASET" \
-                --owner-confirmed check "$slot"
-              ;;
-            registry)
-              .store/bin/python -m atmosiq.operations \
-                --comparison artifacts/staged-candidates/comparison registry-smoke \
-                --packages artifacts/staged-candidates/models --forecast-python .forecast/bin/python \
-                --owner-confirmed > artifacts/operation/registry.json
-              ;;
-          esac
-      - name: Retain sanitized diagnostics
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: operation-diagnostics
-          path: |
-            artifacts/operation/failure.json
-            artifacts/operation/outcome.json
-            artifacts/operation/training.json
-            artifacts/operation/registry.json
-          if-no-files-found: ignore
-          retention-days: 14
+      - name: Install the locked store environment
+        run: |
+          python -m venv .store
+          .store/bin/python -m pip install --require-hashes -r requirements/store-linux.txt
+          .store/bin/python -m pip install --no-deps --no-build-isolation -e .
+          .store/bin/python -m pip check
+      - name: Probe one verified capture
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_SMOKE_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$HOPSWORKS_API_KEY" ]]; then
+            echo 'Configure HOPSWORKS_SMOKE_API_KEY in the protected environment.' >&2
+            exit 1
+          fi
+          .store/bin/python -m atmosiq.pipeline_store --dataset "$PIPELINE_DATASET" \
+            --owner-confirmed check "$REQUESTED_SLOT"
+          printf 'Verified Feature Store smoke for UTC slot %s at %s.\n' \
+            "$REQUESTED_SLOT" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

@@ -1,5 +1,38 @@
 # Automated Lahore operations
 
+## Controlled qualification on the default branch
+
+This release adds a protected, one-slot Feature Store smoke. The only
+operational Actions entry point on `main` is the manual **Lahore qualification
+smoke** workflow. It requires `confirmed=true`, the exact UTC hour of a verified
+capture, and approval from the required reviewer in `atmosiq-operations`.
+The environment allows the `main` branch and disables administrator bypass.
+The project owner is the reviewer for this single-owner pilot. The operational
+schedule, legacy collection workflow, training, registry, promotion and live
+wording are outside the release. The later operational design is described
+below for reference.
+
+Set `ATMOSIQ_PIPELINE_DATASET` to `Resources/atmosiq-pilot` in
+`atmosiq-operations`. Use `HOPSWORKS_SMOKE_API_KEY` in that environment for
+project lookup, dataset read and Feature Store access. The smoke fixes the
+target to `atmosiq_pilot` on `eu-west.cloud.hopsworks.ai` and uses the pinned
+store environment. The original Hopsworks and Groq credentials are reserved
+for their separately approved uses. The smoke reads one retained capture and
+its matching handoff when present, then checks bounded Feature Store upserts
+by exact readback. Seeding a private capture or checkpoint requires separate
+authorization and access. Use the slot from the original verified capture.
+Preserve its acquisition times, source metadata and checksums.
+
+The smoke uses one runner with a 25-minute hard timeout. Allow up to 25
+minutes for a separately approved recovery run. Pause at 20 minutes, on any
+quota or rate-limit error, when the next run would exceed the approved budget,
+or if a checkpoint reaches 12 MB compressed or 64 MB expanded. Treat a
+missing or mismatched capture, unexpected target or write, or failed exact
+readback as a stop condition. Stop dispatches, reject pending approvals and
+cancel an affected run. Preserve verified objects and evidence. Restore only
+from an approved immutable checkpoint in a fresh runner, and use a reviewed
+disabling or revert PR for release rollback. Public deployment remains on hold.
+
 The protected pipeline uses two independently hashed CPython 3.13 locks per
 platform. Matching Windows and Linux workflows install them separately. The
 forecast environments retain the established scientific pins and the CPU Torch
