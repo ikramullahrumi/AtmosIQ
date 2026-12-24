@@ -41,6 +41,20 @@ the whole issue. It emits a sanitized receipt with matching counts and checksums
 This path performs read-only dataset and Feature Store calls. Stop at 20 minutes
 if completion is unlikely. The runner stops at 25 minutes.
 
+The manual **Lahore hourly feature qualification** workflow uses the same
+approved capture and protected review to qualify one row in
+`lahore_hourly_features` v1. It pins the capture and embedded feature digests
+and uses the stored verified-track feature row. The group must have the
+expected offline Delta schema. An existing row for the issue must match the
+canonical projection exactly. An absent group requires `allow_create=true`
+in addition to `confirmed=true` and the exact approved slot. The first upsert
+must pass an exact full-issue readback on a fresh connection before the second
+upsert can proceed. A second fresh readback checks that exactly one matching
+row remains. The receipt reports the verified write and row counts. The
+workflow leaves the existing capture rows intact. Apply the same 20-minute
+intervention threshold and 25-minute hard timeout. Preserve any first write
+after a failure and seek review before retrying.
+
 The manual **Lahore prospective capture qualification** workflow prepares one
 private capture at a time. The protected `ATMOSIQ_CAPTURE_PILOT_START` variable
 identifies the first of two consecutive UTC hours. A dispatch needs `main`,
