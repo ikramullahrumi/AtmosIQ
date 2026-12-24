@@ -479,10 +479,10 @@ def _normalized_rows(frame, group):
     return rows
 
 
-def _lookup_group(store, group):
+def _lookup_group(store, group, *, allow_missing=False):
     with _store_stage("feature_group_lookup", group):
         remote = store.get_feature_group(name=group.name, version=group.version)
-        if remote is None:
+        if remote is None and not allow_missing:
             raise LookupError("Feature group was not returned")
     return remote
 
@@ -495,8 +495,10 @@ def _readback_window(group, rows):
     }
 
 
-def _verify_rows(group, checked, saved, *, exact=False):
+def _verify_rows(group, checked, saved, *, exact=False, allow_empty=False):
     normalized = _normalized_rows(saved, group)
+    if allow_empty and not normalized:
+        return []
     columns = group.primary_key
     expected = {tuple(row[name] for name in columns): row for row in checked}
     returned = {}
@@ -605,22 +607,21 @@ def hosted_smoke(raw: list[dict], features: list[dict]) -> list[dict]:
     return hosted_samples(((RAW, raw), (FEATURES, features)), verify_repeat=True)
 
 
-def hosted_feature_store():
+def hosted_feature_store(*, expected_project=None):
     project = hosted_project()
+    if expected_project is not None and project.name != expected_project:
+        raise StoreValidationFailure(
+            "verification_scope", ValueError(), detail="authenticated project mismatch"
+        )
     with _store_stage("feature_store_lookup"):
         return project.get_feature_store()
 
 
-def read_capture_rows(slot, checked):
-    """Verify one capture through the smoke event window and the full issue scope."""
-    group = CAPTURES
-    with _store_stage("fresh_connection", group):
-        store = hosted_feature_store()
-    remote = _lookup_group(store, group)
+def _validate_group_metadata(remote, group):
     with _store_stage("schema_validation", group):
-        sdk_types = {
-            name: "double" if kind == "float" else kind for name, kind in group.columns.items()
-        }
+        # make_frame uses nullable Int64 and Float64 pandas dtypes.
+        numeric_types = {"integer": "bigint", "float": "double"}
+        sdk_types = {name: numeric_types.get(kind, kind) for name, kind in group.columns.items()}
         fields = {feature.name: feature.type for feature in remote.features}
         if (
             (remote.name, remote.version) != (group.name, group.version)
@@ -632,17 +633,82 @@ def read_capture_rows(slot, checked):
             or remote.stream
             or remote.partition_key
         ):
+            label = "capture" if group is CAPTURES else "hourly feature"
             raise StoreValidationFailure(
-                "schema_validation", ValueError(), group, "capture group metadata mismatch"
+                "schema_validation", ValueError(), group, f"{label} group metadata mismatch"
             )
+
+
+def _issue_frame(remote, group, slot, limit, **bounds):
+    with _store_stage("readback_query", group):
+        query = remote.filter(remote.get_feature("issue_hour") == slot).limit(limit)
+        return query.read(read_options={"arrow_flight_config": {"timeout": 35}}, **bounds)
+
+
+def read_capture_rows(slot, checked):
+    """Verify one capture through the smoke event window and the full issue scope."""
+    group = CAPTURES
+    with _store_stage("fresh_connection", group):
+        store = hosted_feature_store()
+    remote = _lookup_group(store, group)
+    _validate_group_metadata(remote, group)
     window = _readback_window(group, checked)
-    options = {"arrow_flight_config": {"timeout": 35}}
     for bounds in (window, {}):
-        with _store_stage("readback_query", group):
-            query = remote.filter(remote.get_feature("issue_hour") == slot).limit(len(checked) + 1)
-            saved = query.read(read_options=options, **bounds)
+        saved = _issue_frame(remote, group, slot, len(checked) + 1, **bounds)
         verified = _verify_rows(group, checked, saved, exact=True)
     return verified
+
+
+def qualify_hourly_feature(slot, row, connect, *, allow_create):
+    """Upsert one hourly feature twice, verifying each write from a new connection."""
+    group = FEATURES
+    with _store_stage("schema_validation", group):
+        checked = checked_rows(group, [row])
+        if checked[0]["issue_hour"] != slot or checked[0]["track"] != "verified":
+            raise ValueError("expected the verified feature for the approved issue")
+        frame = make_frame(checked, group.columns)
+
+    store = connect()
+    remote = _lookup_group(store, group, allow_missing=True)
+    created = remote is None
+    if created:
+        if not allow_create:
+            raise StoreValidationFailure(
+                "feature_group_lookup", LookupError(), group, "group creation approval required"
+            )
+        with _store_stage("feature_group_creation", group):
+            remote = store.create_feature_group(
+                name=group.name,
+                version=group.version,
+                primary_key=list(group.primary_key),
+                event_time=group.event_time,
+                time_travel_format="DELTA",
+                online_enabled=False,
+                stream=False,
+                statistics_config=False,
+            )
+    else:
+        _validate_group_metadata(remote, group)
+        saved = _issue_frame(remote, group, slot, 2)
+        _verify_rows(group, checked, saved, exact=True, allow_empty=True)
+
+    for _ in range(2):
+        with _store_stage("upsert_execution", group):
+            remote.insert(frame, operation="upsert", write_options={"wait_for_job": True})
+        with _store_stage("fresh_connection", group):
+            reader = connect()
+        remote = _lookup_group(reader, group)
+        _validate_group_metadata(remote, group)
+        saved = _issue_frame(remote, group, slot, 2)
+        verified = _verify_rows(group, checked, saved, exact=True)
+    return {
+        "group": group.name,
+        "version": group.version,
+        "group_created": created,
+        "verified_rows": len(verified),
+        "verified_upserts": 2,
+        "issued_at_utc": verified[0]["issued_at"].isoformat(),
+    }
 
 
 def hosted_samples(groups, *, verify_repeat=False):
