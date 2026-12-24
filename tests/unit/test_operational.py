@@ -1,9 +1,11 @@
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from shutil import copytree
 from subprocess import CalledProcessError
+from urllib.error import HTTPError
 
 import pytest
 
@@ -14,6 +16,7 @@ from atmosiq.features import Record, captured_records, feature_row
 from atmosiq.ingestion import operational, restore
 from atmosiq.ingestion.capture_index import INDEX, issue_index
 from atmosiq.ingestion.operational import HOUR, IncompleteCapture, collect_hour
+from atmosiq.ingestion.providers import open_meteo
 from atmosiq.ingestion.storage import write_snapshot
 
 HOUR_UTC = datetime(2026, 12, 9, 10, tzinfo=UTC)
@@ -59,6 +62,40 @@ def attempt_dir(root, issue):
 
 def fixture_fetch(source, window, *_args, **_kwargs):
     return payload(source, window)
+
+
+def test_prospective_source_receipt_cannot_cross_requested_hour(tmp_path, monkeypatch):
+    before_close = HOUR_UTC + timedelta(minutes=59, seconds=58)
+    times = iter((before_close, before_close + timedelta(seconds=1), HOUR_UTC + HOUR))
+
+    def fetch(url, *, timeout):
+        assert timeout == 15 and url.startswith(operational.LIVE_WEATHER.endpoint)
+        return BytesIO(b'{"original": "response"}')
+
+    monkeypatch.setattr(open_meteo, "urlopen", fetch)
+    with pytest.raises(IncompleteCapture, match="crossed the approved UTC hour"):
+        collect_hour(tmp_path, scheduled=HOUR_UTC, prospective=True, clock=lambda: next(times))
+    assert not list(tmp_path.rglob("issue.json"))
+    assert read(next(tmp_path.rglob("attempt.json")))["failed_source"] == "gfs_live"
+
+
+@pytest.mark.parametrize("failure", ["oversize", "quota"])
+def test_prospective_transport_stops_on_oversize_or_quota(tmp_path, monkeypatch, failure):
+    requests = []
+
+    def fetch(url, *, timeout):
+        requests.append(url)
+        if failure == "quota":
+            raise HTTPError(url, 429, "quota", None, BytesIO())
+        return BytesIO(b"a" * (open_meteo.CAPTURE_RESPONSE_LIMIT + 1))
+
+    monkeypatch.setattr(open_meteo, "urlopen", fetch)
+    with pytest.raises(open_meteo.ProviderFailure):
+        collect_hour(tmp_path, scheduled=HOUR_UTC, prospective=True, clock=clock_after(HOUR_UTC))
+    report = read(next(tmp_path.rglob("attempt.json")))
+    assert len(requests) == report["request_attempts"] == 1
+    assert report["http_status"] == (429 if failure == "quota" else None)
+    assert not list(tmp_path.rglob("issue.json"))
 
 
 def test_two_consecutive_hours_and_replay_preserve_acquisition_evidence(tmp_path, monkeypatch):

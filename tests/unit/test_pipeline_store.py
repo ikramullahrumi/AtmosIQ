@@ -1,7 +1,8 @@
+import base64
 import json
 import logging
 import sys
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,10 +10,11 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 import yaml
-from test_operational import clock_after, fixture_fetch
+from test_operational import clock_after, fixture_fetch, payload
 
-from atmosiq import feature_store, pipeline_store
+from atmosiq import feature_store, pipeline_store, prospective
 from atmosiq.ingestion import operational
+from atmosiq.ingestion.providers import open_meteo
 from atmosiq.mlops import capture_bundle, key
 from atmosiq.pipeline_store import Dataset
 from atmosiq.publication import canonical
@@ -372,3 +374,235 @@ def test_readback_workflow_guards_and_dispatch_command():
     assert verify["env"] == {"HOPSWORKS_API_KEY": "${{ secrets.HOPSWORKS_SMOKE_API_KEY }}"}
     assert 'atmosiq.pipeline_store --dataset "$PIPELINE_DATASET"' in verify["run"]
     assert '--owner-confirmed verify-capture "$REQUESTED_SLOT"' in verify["run"]
+
+
+class DatasetError(Exception):
+    def __init__(self, status_code, error_code):
+        super().__init__("private credential and signed URL")
+        self.response = SimpleNamespace(status_code=status_code)
+        self.error_code = error_code
+
+
+@pytest.fixture
+def pilot(tmp_path, monkeypatch):
+    first = datetime(2026, 12, 24, 10, tzinfo=UTC)
+    states = SimpleNamespace(
+        files={},
+        folders={prospective.PILOT_DATASET},
+        requests=[],
+        writes=[],
+        reads=[],
+        logins=0,
+        lookup_error=None,
+        interrupt=False,
+        bad_stream=None,
+    )
+    monkeypatch.setenv("HOPSWORKS_HOST", prospective.PILOT_HOST)
+    monkeypatch.setenv("HOPSWORKS_PROJECT", prospective.PILOT_PROJECT)
+    monkeypatch.setitem(
+        sys.modules,
+        "hopsworks_common.client.exceptions",
+        SimpleNamespace(RestAPIError=DatasetError),
+    )
+
+    def connect():
+        states.logins += 1
+        connection = states.logins
+
+        def request(method, route, *, timeout, stream=False, query_params=None):
+            assert method == "GET" and route[:3] == ["project", 123, "dataset"] and timeout == 15
+            path = route[-1]
+            if states.lookup_error is not None:
+                raise states.lookup_error
+            if stream:
+                assert route[3:-1] == ["download", "with_auth"] and query_params == {
+                    "type": "DATASET"
+                }
+                states.reads.append(connection)
+                data = states.files[path] if states.bad_stream is None else states.bad_stream
+                return Response(data)
+            if path in states.folders:
+                return {"attributes": {"size": 0}}
+            if path not in states.files:
+                raise DatasetError(400, 110018)
+            return {"attributes": {"size": len(states.files[path])}}
+
+        def upload(path, parent, *, overwrite, simultaneous_chunks, max_chunk_retries):
+            assert not overwrite and simultaneous_chunks == 1 and max_chunk_retries == 0
+            target = f"{parent}/{Path(path).name}"
+            assert target not in states.files and parent in states.folders
+            states.writes.append(target)
+            states.files[target] = Path(path).read_bytes()
+            if states.interrupt:
+                raise ConnectionError("private credential and signed URL")
+
+        api = SimpleNamespace(mkdir=states.folders.add, upload=upload)
+        return api, SimpleNamespace(_project_id=123, _send_request=request)
+
+    class Response:
+        def __init__(self, value):
+            self.value = value
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def iter_content(self, *, chunk_size):
+            assert chunk_size <= 64 * 1024
+            yield self.value
+
+        def read(self, size):
+            assert size == open_meteo.CAPTURE_RESPONSE_LIMIT + 1
+            return self.value[:size]
+
+    def fetch(url, *, timeout):
+        assert timeout == 15
+        source = next(item for item in operational.LIVE_SOURCES if url.startswith(item.endpoint))
+        data = json.dumps(payload(source, operational._window(first)), indent=2, ensure_ascii=False)
+        wire = (data + "\n").encode()
+        states.requests.append((source.name, wire))
+        return Response(wire)
+
+    monkeypatch.setattr(prospective, "_connect", connect)
+    monkeypatch.setattr(open_meteo, "urlopen", fetch)
+
+    def phase(name, *, slot=first, now=None, work=tmp_path, expected=None):
+        args = SimpleNamespace(
+            dataset=prospective.PILOT_DATASET,
+            slot=slot,
+            first_slot=first,
+            phase=name,
+            work=work,
+            expected_sha256=expected,
+        )
+        clock = clock_after(slot if now is None else now)
+        return prospective.capture(args, clock=clock)
+
+    return first, states, phase
+
+
+def test_prospective_slots_preserve_bytes_timing_and_replay(tmp_path, pilot):
+    first, stores, phase = pilot
+    for slot in (first, first + HOUR):
+        work = tmp_path / f"hour-{slot.hour}"
+        reads_before = len(stores.reads)
+        assert phase("inspect", slot=slot, work=work)["storage"] == "absent"
+        collect = phase("collect", slot=slot, work=work)
+        assert len(stores.reads) == reads_before
+        result = phase("store", slot=slot, work=work)
+        assert result["storage"] == "verified_upload" and result["sha256"] == collect["sha256"]
+        assert stores.reads[-1] == stores.logins
+        assert len(stores.reads) == reads_before + 1
+        encoded = stores.files[stores.writes[-1]]
+        bundle = json.loads(encoded)
+        assert sha256(encoded).hexdigest() == result["sha256"]
+        for source, wire in stores.requests[-2:]:
+            record = json.loads(base64.b64decode(bundle["files"][f"{source}.json"]))
+            assert base64.b64decode(record["response_body_base64"]) == wire
+            assert record["response_sha256"] == sha256(wire).hexdigest()
+            assert (
+                record["acquired_at_utc"] == record["available_at_utc"] == record["received_at_utc"]
+            )
+            assert record["provider_run_utc"] is None
+            assert (
+                slot
+                <= timestamp(record["request_started_at_utc"])
+                < timestamp(record["received_at_utc"])
+            )
+            assert timestamp(record["received_at_utc"]) <= timestamp(collect["issued_at_utc"])
+            assert (
+                timestamp(collect["issued_at_utc"])
+                <= timestamp(collect["prepared_at_utc"])
+                < slot + HOUR
+            )
+    prior = sha256(stores.files[stores.writes[0]]).hexdigest()
+    reuse = phase("inspect", now=first + 2 * HOUR, work=tmp_path / "replay", expected=prior)
+    assert reuse["storage"] == "verified_reuse" and reuse["sha256"] == prior
+    assert not reuse["upload_attempted"] and len(stores.writes) == 2 and len(stores.requests) == 4
+
+
+@pytest.mark.parametrize(
+    "fault", ["conflict", "interrupt", "short_read", "excess_read", "altered_read"]
+)
+def test_prospective_storage_stops_without_overwriting(tmp_path, pilot, fault):
+    first, stores, phase = pilot
+    phase("inspect")
+    digest = phase("collect")["sha256"]
+    path = f"{prospective.PILOT_DATASET}/{key(first, 'capture.json')}"
+    if fault == "conflict":
+        stores.files[path] = b"conflicting evidence"
+    elif fault == "interrupt":
+        stores.interrupt = True
+    elif fault == "short_read":
+        stores.bad_stream = b"short readback"
+    elif fault == "excess_read":
+        stores.bad_stream = (tmp_path / "capture.json").read_bytes() + b"extra"
+    else:
+        stores.bad_stream = (tmp_path / "capture.json").read_bytes()[:-1] + b"?"
+    with pytest.raises(feature_store.StoreFailure):
+        phase("store")
+    report = json.loads((tmp_path / "store.json").read_bytes())
+    assert report["storage"] == "unverified" and "private credential" not in report["failure"]
+    if fault == "conflict":
+        assert stores.files[path] == b"conflicting evidence" and stores.writes == []
+    else:
+        assert sha256(stores.files[path]).hexdigest() == digest and stores.writes == [path]
+    if fault == "interrupt":
+        replay = phase("inspect", now=first + HOUR, work=tmp_path / "replay", expected=digest)
+        assert replay["storage"] == "verified_reuse" and stores.writes == [path]
+
+
+@pytest.mark.parametrize(("status", "code"), [(401, 110018), (404, 999999), (429, None)])
+def test_prospective_lookup_errors_are_not_absence(pilot, status, code):
+    _, stores, phase = pilot
+    stores.lookup_error = DatasetError(status, code)
+    with pytest.raises(feature_store.StoreFailure, match="stage=capture_lookup"):
+        phase("inspect")
+    assert stores.writes == stores.requests == []
+
+
+def test_prospective_admission_rejects_early_expired_and_unapproved_slots(tmp_path, pilot):
+    first, stores, phase = pilot
+    with pytest.raises(feature_store.StoreFailure, match="stage=capture_scope"):
+        phase("inspect", now=first - HOUR)
+    with pytest.raises(feature_store.StoreFailure, match="stage=capture_scope"):
+        phase("inspect", slot=first + 2 * HOUR)
+    with pytest.raises(feature_store.StoreFailure, match="stage=capture_window"):
+        phase("inspect", now=first + HOUR)
+    with pytest.raises(feature_store.StoreFailure, match="stage=capture_admission"):
+        phase("collect", work=tmp_path / "not-admitted")
+    assert stores.logins == 1 and stores.requests == stores.writes == []
+
+
+def test_prospective_slot_expiring_after_preflight_never_calls_providers(pilot):
+    first, stores, phase = pilot
+    phase("inspect")
+    with pytest.raises(feature_store.StoreFailure, match="stage=capture_collection"):
+        phase("collect", now=first + HOUR)
+    assert stores.requests == stores.writes == []
+
+
+def test_prospective_workflow_is_manual_protected_and_credential_separated():
+    path = Path(__file__).resolve().parents[2] / ".github/workflows/capture-hourly.yml"
+    workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    assert workflow["on"]["workflow_dispatch"]["inputs"]["confirmed"]["default"] == "false"
+    job = workflow["jobs"]["capture"]
+    assert set(map(str.strip, job["if"].split("&&"))) == {
+        "github.event_name == 'workflow_dispatch'",
+        "github.ref == 'refs/heads/main'",
+        "inputs.confirmed",
+    }
+    assert job["environment"] == "atmosiq-operations" and job["timeout-minutes"] == "25"
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["concurrency"]["group"] == "atmosiq-hosted-lahore"
+    _, _, install, inspect, collect, store, _ = job["steps"]
+    for step in (inspect, store):
+        assert step["env"]["HOPSWORKS_API_KEY"] == "${{ secrets.HOPSWORKS_CAPTURE_API_KEY }}"
+    for step in (collect, store):
+        assert step["if"] == "steps.inspect.outputs.storage == 'absent'"
+    assert "env" not in collect
+    assert "--require-hashes -r requirements/store-linux.txt" in install["run"]
+    assert "--require-hashes -r requirements/forecast-linux.txt" in collect["run"]

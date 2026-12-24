@@ -1,5 +1,6 @@
 """Capture the Lahore provider responses actually observed during each hourly run."""
 
+import base64
 import json
 from collections.abc import Callable
 from dataclasses import replace
@@ -13,7 +14,10 @@ from atmosiq.ingestion.capture_index import INDEX, SLOT_FORMAT, indexed_marker, 
 from atmosiq.ingestion.hourly import UtcWindow
 from atmosiq.ingestion.providers.historical_sources import AQI, UV, WEATHER
 from atmosiq.ingestion.providers.open_meteo import (
+    CAPTURE_RESPONSE_LIMIT,
+    HourlyResponse,
     HourlySource,
+    ProviderFailure,
     fetch_hourly,
     normalize_hourly,
     request_url,
@@ -38,6 +42,7 @@ LIVE_WEATHER = replace(
 LIVE_AQI = replace(AQI, name="cams_live")
 LIVE_SOURCES = (LIVE_WEATHER, LIVE_AQI)
 FORECAST_HOURS = 24
+PROSPECTIVE_CAPTURE = "prospective"
 
 
 class IncompleteCapture(ValueError):
@@ -67,19 +72,40 @@ def _capture(
     started: datetime,
     timeout: float,
     clock: Callable[[], datetime],
+    *,
+    prospective: bool,
 ) -> dict:
     path = directory / f"{source.name}.json"
     anchor = utc_hour(started)
     window = _window(anchor)
     url = request_url(source, window)
-    payload = fetch_hourly(source, window, timeout, retries=2)
-    acquired = as_utc(clock())
+
+    def capture_clock():
+        instant = as_utc(clock())
+        if instant < started or utc_hour(instant) != anchor:
+            raise IncompleteCapture("provider request crossed the approved UTC hour")
+        return instant
+
+    options = {"capture_clock": capture_clock} if prospective else {}
+    response = fetch_hourly(source, window, timeout, retries=2, **options)
+    payload = response.payload if isinstance(response, HourlyResponse) else response
+    acquired = response.received if isinstance(response, HourlyResponse) else as_utc(clock())
     evidence = {
         "source": source.name,
         "request_url": url,
         "acquired_at_utc": acquired.isoformat(),
         "response": payload,
     }
+    if prospective:
+        if not isinstance(response, HourlyResponse):
+            raise ValueError("prospective capture requires original provider bytes")
+        evidence.update(
+            response_body_base64=base64.b64encode(response.body).decode("ascii"),
+            response_sha256=sha256(response.body).hexdigest(),
+            request_started_at_utc=response.request_started.isoformat(),
+            received_at_utc=response.received.isoformat(),
+            request_attempts=response.attempts,
+        )
     write_snapshot(path, evidence)
     if acquired < started:
         raise ValueError("clock moved backwards during collection")
@@ -118,9 +144,30 @@ def _file_digest(path: Path) -> str:
     return sha256(path.read_bytes()).hexdigest()
 
 
-def read_issue(
-    path: Path, *, include_legacy: bool = False
-) -> tuple[dict, list[dict]] | None:
+def _verify_response(snapshot, source, window, started, acquired):
+    body = base64.b64decode(snapshot["response_body_base64"], validate=True)
+    requested = timestamp(snapshot["request_started_at_utc"])
+    raw_run = snapshot["response"].get("forecast_reference_time")
+    attempts = snapshot["request_attempts"]
+    if (
+        not 0 < len(body) <= CAPTURE_RESPONSE_LIMIT
+        or sha256(body).hexdigest() != snapshot["response_sha256"]
+        or json.loads(body) != snapshot["response"]
+        or not started <= requested <= acquired == timestamp(snapshot["received_at_utc"])
+        or snapshot["provider_run_utc"] != (timestamp(raw_run).isoformat() if raw_run else None)
+        or type(attempts) is not int
+        or not 1 <= attempts <= 3
+    ):
+        raise ValueError("invalid provider response evidence")
+    normalized = normalize_hourly(snapshot["response"], window, source, input_mode="operational")
+    units = {name: unit or "dimensionless" for name, unit in normalized["units"].items()}
+    if snapshot["units"] != units or any(
+        snapshot[field] != normalized[field] for field in ("records", "quality", "provenance")
+    ):
+        raise ValueError("provider response and canonical source records differ")
+
+
+def read_issue(path: Path, *, include_legacy: bool = False) -> tuple[dict, list[dict]] | None:
     """Validate a published issue and its captures, with opt-in pilot replay."""
     try:
         return _read_issue(path, include_legacy)
@@ -142,6 +189,11 @@ def _read_issue(path: Path, include_legacy: bool) -> tuple[dict, list[dict]] | N
         raise ValueError("published issue has inconsistent slot or cutoff")
     if set(issue["sources"]) != {source.name for source in LIVE_SOURCES}:
         raise ValueError("published issue does not identify both live sources")
+    prospective = issue.get("capture_profile") == PROSPECTIVE_CAPTURE
+    if prospective and (
+        legacy or slot != hour or not issued <= timestamp(issue["prepared_at_utc"]) < hour + HOUR
+    ):
+        raise ValueError("prospective issue was not prepared inside its approved UTC hour")
 
     directory = path.parent
     if not legacy:
@@ -190,6 +242,8 @@ def _read_issue(path: Path, include_legacy: bool) -> tuple[dict, list[dict]] | N
             if acquired < started or snapshot["request_url"] != request_url(source, _window(hour)):
                 raise ValueError("source belongs to an incompatible attempt")
             _coverage(snapshot, source, hour)
+        if prospective:
+            _verify_response(snapshot, source, _window(hour), started, acquired)
         records.append(snapshot)
     return issue, records
 
@@ -200,6 +254,7 @@ def collect_hour(
     scheduled: datetime | None = None,
     timeout: float = 15,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    prospective: bool = False,
 ) -> dict:
     """Collect one same-hour attempt, then expose its validated features and sources."""
     from atmosiq.features import FEATURE_LOOKBACK, capture_records, feature_row
@@ -210,6 +265,8 @@ def collect_hour(
         raise ValueError("scheduled slot must be an exact UTC hour")
     if slot > utc_hour(started):
         raise ValueError("scheduled slot is in the future")
+    if prospective and slot != utc_hour(started):
+        raise IncompleteCapture("approved prospective slot has expired")
 
     directory = root / slot.strftime(SLOT_FORMAT)
     path = directory / "issue.json"
@@ -217,6 +274,8 @@ def collect_hour(
         saved = read_issue(path)
         if saved is None:
             raise ValueError(f"legacy pilot issue already exists for {utc_key(slot)}")
+        if prospective and saved[0].get("capture_profile") != PROSPECTIVE_CAPTURE:
+            raise ValueError("existing capture lacks prospective response evidence")
         return saved[0]
 
     hour = utc_hour(started)
@@ -229,8 +288,15 @@ def collect_hour(
         "started_at_utc": started.isoformat(),
     }
     write_snapshot(report, {**metadata, "status": "started"})
+    failed_source = None
     try:
-        sources = [_capture(source, attempt, started, timeout, clock) for source in LIVE_SOURCES]
+        sources = []
+        for source in LIVE_SOURCES:
+            failed_source = source.name
+            sources.append(
+                _capture(source, attempt, started, timeout, clock, prospective=prospective)
+            )
+        failed_source = None
         issued = as_utc(clock())
         if issued < max(timestamp(record["acquired_at_utc"]) for record in sources):
             raise ValueError("issue cutoff precedes source acquisition")
@@ -301,10 +367,21 @@ def collect_hour(
             "features_sha256": _file_digest(feature_path),
             "sources": entries,
         }
+        if prospective:
+            issue.update(capture_profile=PROSPECTIVE_CAPTURE, prepared_at_utc=prepared.isoformat())
         write_snapshot(root / INDEX, {**index, issue_key: directory.name})
         write_snapshot(path, issue)
     except Exception as error:
         status = "degraded" if isinstance(error, IncompleteCapture) else "failed"
-        write_snapshot(report, {**metadata, "status": status, "error": str(error)})
+        failure = {
+            **metadata,
+            "status": status,
+            "error": type(error).__name__ if prospective else str(error),
+        }
+        if prospective:
+            failure["failed_source"] = failed_source
+            if isinstance(error, ProviderFailure):
+                failure.update(request_attempts=error.attempts, http_status=error.status)
+        write_snapshot(report, failure)
         raise
     return issue
