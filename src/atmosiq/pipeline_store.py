@@ -357,6 +357,10 @@ def _run_command(args):
         return verify_capture(args.dataset, args.slot)
     if args.command == "verify-hourly-feature":
         return verify_hourly_feature(args.dataset, args.slot, allow_create=args.allow_create)
+    if args.command == "capture":
+        from atmosiq.prospective import capture
+
+        return capture(args)
     dataset = Dataset(args.dataset, lambda: hosted_project().get_dataset_api())
     if args.command == "get":
         return 0 if dataset.get(args.identity, args.path) else 3
@@ -393,6 +397,8 @@ def _run_command(args):
 
 
 def main(argv=None):
+    from atmosiq.prospective import capture_slot
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--owner-confirmed", action="store_true")
@@ -416,6 +422,12 @@ def main(argv=None):
     hourly = subcommands.add_parser("verify-hourly-feature")
     hourly.add_argument("slot", type=_readback_slot)
     hourly.add_argument("--allow-create", action="store_true")
+    capture = subcommands.add_parser("capture")
+    capture.add_argument("phase", choices=("inspect", "collect", "store"))
+    capture.add_argument("slot", type=capture_slot)
+    capture.add_argument("work", type=Path)
+    capture.add_argument("--first-slot", type=capture_slot, required=True)
+    capture.add_argument("--expected-sha256")
     for command in ("features", "issue", "issue-marker", "smoke"):
         subcommands.add_parser(command).add_argument("path", type=Path)
     args = parser.parse_args(argv)

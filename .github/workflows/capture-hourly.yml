@@ -1,0 +1,104 @@
+name: Lahore prospective capture qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmed:
+        description: Owner authorization for one capture or read-only replay
+        type: boolean
+        required: true
+        default: false
+      slot:
+        description: One of the two approved UTC capture slots
+        type: string
+        required: true
+      expected_sha256:
+        description: Prior capture digest when replaying an existing slot
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atmosiq-hosted-lahore
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      inputs.confirmed
+    runs-on: ubuntu-latest
+    environment: atmosiq-operations
+    timeout-minutes: 25
+    env:
+      REQUESTED_SLOT: ${{ inputs.slot }}
+      FIRST_SLOT: ${{ vars.ATMOSIQ_CAPTURE_PILOT_START }}
+      HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
+      HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
+      PIPELINE_DATASET: ${{ vars.ATMOSIQ_PIPELINE_DATASET }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install the locked store environment
+        run: |
+          set -euo pipefail
+          printf 'CAPTURE_WORK=%s/atmosiq-capture\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          python -m venv .store
+          .store/bin/python -m pip install --require-hashes -r requirements/store-linux.txt
+          .store/bin/python -m pip install --no-deps --no-build-isolation -e .
+          .store/bin/python -m pip check
+      - name: Inspect the approved capture slot
+        id: inspect
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_CAPTURE_API_KEY }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$EXPECTED_SHA256" ]]; then args+=(--expected-sha256 "$EXPECTED_SHA256"); fi
+          .store/bin/python -m atmosiq.pipeline_store --dataset "$PIPELINE_DATASET" \
+            --owner-confirmed capture inspect "$REQUESTED_SLOT" "$CAPTURE_WORK" \
+            --first-slot "$FIRST_SLOT" "${args[@]}"
+          state=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["storage"])' \
+            "$CAPTURE_WORK/inspect.json")
+          case "$state" in
+            absent|verified_reuse) printf 'storage=%s\n' "$state" >> "$GITHUB_OUTPUT" ;;
+            *) exit 1 ;;
+          esac
+      - name: Collect the current-hour provider responses
+        if: steps.inspect.outputs.storage == 'absent'
+        run: |
+          set -euo pipefail
+          python -m venv .forecast
+          .forecast/bin/python -m pip install --require-hashes -r requirements/forecast-linux.txt
+          .forecast/bin/python -m pip install --no-deps --no-build-isolation -e .
+          .forecast/bin/python -m pip check
+          .forecast/bin/python -m atmosiq.pipeline_store --dataset "$PIPELINE_DATASET" \
+            --owner-confirmed capture collect "$REQUESTED_SLOT" "$CAPTURE_WORK" \
+            --first-slot "$FIRST_SLOT"
+      - name: Store and verify the immutable capture
+        if: steps.inspect.outputs.storage == 'absent'
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_CAPTURE_API_KEY }}
+        run: |
+          set -euo pipefail
+          .store/bin/python -m atmosiq.pipeline_store --dataset "$PIPELINE_DATASET" \
+            --owner-confirmed capture store "$REQUESTED_SLOT" "$CAPTURE_WORK" \
+            --first-slot "$FIRST_SLOT"
+      - name: Summarize capture health
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -z "${CAPTURE_WORK:-}" ]]; then exit 0; fi
+          for phase in inspect collect store; do
+            receipt="$CAPTURE_WORK/$phase.json"
+            if [[ -f "$receipt" ]]; then
+              { printf '\n### %s\n\n```json\n' "$phase"; cat "$receipt"; printf '```\n'; } \
+                >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done

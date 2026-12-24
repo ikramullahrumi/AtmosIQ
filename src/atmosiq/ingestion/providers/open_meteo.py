@@ -2,6 +2,7 @@
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http.client import IncompleteRead
@@ -17,6 +18,7 @@ from atmosiq.time import utc_hour, utc_key
 
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 MODEL = "era5"
+CAPTURE_RESPONSE_LIMIT = 128 * 1024
 logger = logging.getLogger(__name__)
 FIELDS = {
     "temperature_2m": ("°C", None, None),
@@ -41,6 +43,22 @@ class HourlySource:
     attribution: str
     time_basis: str
     timing_limit: str
+
+
+@dataclass(frozen=True)
+class HourlyResponse:
+    payload: object
+    body: bytes
+    request_started: datetime
+    received: datetime
+    attempts: int
+
+
+class ProviderFailure(ValueError):
+    def __init__(self, message, *, attempts, status=None):
+        super().__init__(message)
+        self.attempts = attempts
+        self.status = status
 
 
 ARCHIVE = HourlySource(
@@ -75,30 +93,58 @@ def request_url(source: HourlySource, window: UtcWindow) -> str:
 
 
 def fetch_hourly(
-    source: HourlySource, window: UtcWindow, timeout: float, *, retries: int
+    source: HourlySource,
+    window: UtcWindow,
+    timeout: float,
+    *,
+    retries: int,
+    capture_clock: Callable[[], datetime] | None = None,
 ) -> object:
     url = request_url(source, window)
+
+    def failure(message, attempts, status=None):
+        if capture_clock is None:
+            return ValueError(message)
+        return ProviderFailure(message, attempts=attempts, status=status)
+
     for attempt in range(retries + 1):
         delay = 2**attempt
+        started = capture_clock() if capture_clock else None
         try:
             logger.info("request\t%s", url)
             with urlopen(url, timeout=timeout) as response:
-                return json.load(response)
+                if capture_clock is None:
+                    return json.load(response)
+                body = response.read(CAPTURE_RESPONSE_LIMIT + 1)
+                received = capture_clock()
+                if len(body) > CAPTURE_RESPONSE_LIMIT:
+                    raise failure("provider body exceeds capture budget", attempt + 1)
+                if received < started:
+                    raise ValueError("clock moved backwards during provider acquisition")
+                return HourlyResponse(json.loads(body), body, started, received, attempt + 1)
         except HTTPError as error:
             retry_after = error.headers.get("Retry-After") if error.headers else None
             error.close()
             message = f"Open-Meteo {source.name} returned HTTP {error.code}"
-            if error.code not in {429, 500, 502, 503, 504} or attempt == retries:
-                raise ValueError(message) from error
+            if (
+                error.code not in {429, 500, 502, 503, 504}
+                or attempt == retries
+                or (capture_clock is not None and error.code == 429)
+            ):
+                raise failure(message, attempt + 1, error.code) from error
             if retry_after is not None:
                 if not retry_after.isdecimal() or int(retry_after) > 30:
-                    raise ValueError(
-                        f"{message}. Retry after the provider's requested delay"
+                    raise failure(
+                        f"{message}. Retry after the provider's requested delay",
+                        attempt + 1,
+                        error.code,
                     ) from error
                 delay = max(delay, int(retry_after))
         except (OSError, IncompleteRead) as error:
             if attempt == retries:
-                raise ValueError(f"could not reach Open-Meteo {source.name} ({error})") from error
+                raise failure(
+                    f"could not reach Open-Meteo {source.name} ({error})", attempt + 1
+                ) from error
         sleep(delay)
     raise AssertionError("retry loop did not execute")
 

@@ -55,6 +55,32 @@ workflow leaves the existing capture rows intact. Apply the same 20-minute
 intervention threshold and 25-minute hard timeout. Preserve any first write
 after a failure and seek review before retrying.
 
+The manual **Lahore prospective capture qualification** workflow prepares one
+private capture at a time. The protected `ATMOSIQ_CAPTURE_PILOT_START` variable
+identifies the first of two consecutive UTC hours. A dispatch needs `main`,
+`confirmed=true`, one exact slot and environment approval. Inspect the slot
+before calling providers. An existing verified bundle is read-only replay and
+can be checked against a prior digest. An expired empty slot reports `missed`.
+Only a current-hour slot can collect fresh data. Preserve the two original
+provider response bodies, their digests and request and receipt timestamps.
+Acquisition is evidence of availability by the receipt time. Provider
+publication time remains unknown when the response supplies no such evidence.
+
+The store steps require a dedicated `HOPSWORKS_CAPTURE_API_KEY` for
+`atmosiq_pilot`, with project access, dataset read and dataset creation scopes.
+The acquisition step receives no Hopsworks key. Store at most one object at
+`Resources/atmosiq-pilot/<UTC slot>/capture.json`, with no overwrite and a
+fresh-connection SHA-256 and restoration check. The receipt distinguishes
+acquisition, validation, verified upload and verified reuse. An interrupted
+upload is unresolved until a separate exact-slot read-only check. Preserve
+existing evidence and stop on conflicting values, quota or schema errors.
+Bound each original source body at 128 KiB and each bundle at 1 MiB. Use a
+15-second provider socket timeout with at most three attempts per source.
+Intervene at 20 minutes when completion is unlikely. The job stops at 25
+minutes. This path accumulates source evidence independently of forecasting
+and checkpoint recovery. The two prospective slots require separate execution
+approval.
+
 The protected pipeline uses two independently hashed CPython 3.13 locks per
 platform. Matching Windows and Linux workflows install them separately. The
 forecast environments retain the established scientific pins and the CPU Torch
