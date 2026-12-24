@@ -1,0 +1,64 @@
+name: Lahore hourly feature qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmed:
+        description: Owner authorization for two upserts of the approved hourly feature
+        type: boolean
+        required: true
+        default: false
+      slot:
+        description: Approved UTC capture slot
+        type: string
+        required: true
+      allow_create:
+        description: Owner authorization to create the hourly feature group if absent
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atmosiq-hosted-lahore
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      inputs.confirmed && inputs.slot == '2026-12-23T03:00:00Z'
+    runs-on: ubuntu-latest
+    environment: atmosiq-operations
+    timeout-minutes: 25
+    env:
+      REQUESTED_SLOT: ${{ inputs.slot }}
+      HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
+      HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
+      PIPELINE_DATASET: ${{ vars.ATMOSIQ_PIPELINE_DATASET }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install the locked store environment
+        run: |
+          python -m venv .store
+          .store/bin/python -m pip install --require-hashes -r requirements/store-linux.txt
+          .store/bin/python -m pip install --no-deps --no-build-isolation -e .
+          .store/bin/python -m pip check
+      - name: Verify the engineered hourly feature
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_SMOKE_API_KEY }}
+          ALLOW_CREATE: ${{ inputs.allow_create }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$ALLOW_CREATE" == 'true' ]]; then args+=(--allow-create); fi
+          .store/bin/python -m atmosiq.pipeline_store --dataset "$PIPELINE_DATASET" \
+            --owner-confirmed verify-hourly-feature "$REQUESTED_SLOT" "${args[@]}" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          printf '\nVerified hourly feature at release %s.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"

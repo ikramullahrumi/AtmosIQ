@@ -5,7 +5,8 @@ import json
 import logging
 import os
 import re
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,15 +14,19 @@ from time import monotonic
 
 from atmosiq.feature_store import (
     CAPTURES,
+    FEATURES,
     Group,
     StoreFailure,
     StoreValidationFailure,
     _store_stage,
     checked_rows,
     exception_context,
+    feature_record,
+    hosted_feature_store,
     hosted_project,
     hosted_samples,
     ledger_sample,
+    qualify_hourly_feature,
     raw_at_issue,
     read_capture_rows,
 )
@@ -40,6 +45,7 @@ CAPTURE_SIZE = 53686
 CAPTURE_SHA256 = "11b2e3e45cfebfbd276ea483f665cb04aeb3324e0d73a6ebb51fdfc2c01f2ca6"
 CAPTURE_ROWS = 225
 CAPTURE_ROWS_SHA256 = "1eeb47acaf7d98c5608bb1aa24833f6bf08381314ce2282fcdb06e7e90354484"
+FEATURE_SHA256 = "da2b1bc5328ae66fc467447e85aa9cf422c28ceff4792b6ca8537c7023f658ba"
 ACTIVITY = Group(
     "lahore_agent_activity",
     1,
@@ -238,8 +244,8 @@ def _capture_rows_digest(rows):
     return sha256(canonical(normalized)).hexdigest()
 
 
-def verify_capture(dataset, slot):
-    started = monotonic()
+@contextmanager
+def _qualification_capture(dataset, slot, group):
     if (
         dataset != READBACK_DATASET
         or slot != timestamp(READBACK_SLOT)
@@ -247,45 +253,54 @@ def verify_capture(dataset, slot):
         or os.getenv("HOPSWORKS_PROJECT") != READBACK_PROJECT
     ):
         raise StoreValidationFailure(
-            "verification_scope", ValueError(), CAPTURES, "approved pilot target and slot required"
+            "verification_scope", ValueError(), group, "approved pilot target and slot required"
         )
     remote = f"{dataset}/{key(slot, 'capture.json')}"
-    with _store_stage("capture_metadata", CAPTURES):
+    with _store_stage("capture_metadata", group):
         project = hosted_project()
         if project.name != READBACK_PROJECT:
             raise StoreValidationFailure(
-                "verification_scope", ValueError(), CAPTURES, "authenticated project mismatch"
+                "verification_scope", ValueError(), group, "authenticated project mismatch"
             )
         api = project.get_dataset_api()
         if int(api.get(remote)["attributes"]["size"]) != CAPTURE_SIZE:
             raise StoreValidationFailure(
-                "capture_metadata", ValueError(), CAPTURES, "remote capture size mismatch"
+                "capture_metadata", ValueError(), group, "remote capture size mismatch"
             )
     with TemporaryDirectory() as scratch:
         root = Path(scratch)
         target = (root / "capture.json").resolve()
-        with _store_stage("capture_download", CAPTURES):
+        with _store_stage("capture_download", group):
             saved = Path(api.download(remote, local_path=str(target), overwrite=False)).resolve()
             if saved != target or saved.stat().st_size != CAPTURE_SIZE:
                 raise ValueError("Unexpected downloaded capture path or size")
             blob = saved.read_bytes()
-        with _store_stage("capture_integrity", CAPTURES):
+        with _store_stage("capture_integrity", group):
             if sha256(blob).hexdigest() != CAPTURE_SHA256:
                 raise StoreValidationFailure(
-                    "capture_integrity", ValueError(), CAPTURES, "capture SHA-256 mismatch"
+                    "capture_integrity", ValueError(), group, "capture SHA-256 mismatch"
                 )
-        with _store_stage("capture_provenance", CAPTURES):
+        with _store_stage("capture_provenance", group):
             marker = restore_capture(root, slot, json.loads(blob))
-            rows = raw_at_issue(marker, include_horizons=True)
-            expected = checked_rows(CAPTURES, rows)
-            if (
-                len(rows) != CAPTURE_ROWS
-                or len(expected) != CAPTURE_ROWS
-                or _capture_rows_digest(expected) != CAPTURE_ROWS_SHA256
-            ):
-                raise StoreValidationFailure(
-                    "capture_provenance", ValueError(), CAPTURES, "canonical capture rows mismatch"
-                )
+        yield marker
+
+
+def verify_capture(dataset, slot):
+    started = monotonic()
+    with (
+        _qualification_capture(dataset, slot, CAPTURES) as marker,
+        _store_stage("capture_provenance", CAPTURES),
+    ):
+        rows = raw_at_issue(marker, include_horizons=True)
+        expected = checked_rows(CAPTURES, rows)
+        if (
+            len(rows) != CAPTURE_ROWS
+            or len(expected) != CAPTURE_ROWS
+            or _capture_rows_digest(expected) != CAPTURE_ROWS_SHA256
+        ):
+            raise StoreValidationFailure(
+                "capture_provenance", ValueError(), CAPTURES, "canonical capture rows mismatch"
+            )
     verified = read_capture_rows(slot, expected)
     with _store_stage("durable_readback", CAPTURES):
         digest = _capture_rows_digest(verified)
@@ -311,9 +326,37 @@ def verify_capture(dataset, slot):
     }
 
 
+def verify_hourly_feature(dataset, slot, *, allow_create):
+    started = monotonic()
+    with (
+        _qualification_capture(dataset, slot, FEATURES) as marker,
+        _store_stage("capture_provenance", FEATURES),
+    ):
+        attempt = json.loads(marker.read_bytes())["attempt"]
+        data = (marker.parent / "attempts" / attempt / "features.json").read_bytes()
+        if sha256(data).hexdigest() != FEATURE_SHA256:
+            raise StoreValidationFailure(
+                "capture_provenance", ValueError(), FEATURES, "engineered feature SHA-256 mismatch"
+            )
+        row = feature_record(json.loads(data))
+    connect = partial(hosted_feature_store, expected_project=READBACK_PROJECT)
+    result = qualify_hourly_feature(slot, row, connect, allow_create=allow_create)
+    return {
+        **result,
+        "slot": READBACK_SLOT,
+        "expected_rows": 1,
+        "capture_sha256": CAPTURE_SHA256,
+        "feature_sha256": FEATURE_SHA256,
+        "capture_group_writes": 0,
+        "elapsed_seconds": round(monotonic() - started, 3),
+    }
+
+
 def _run_command(args):
     if args.command == "verify-capture":
         return verify_capture(args.dataset, args.slot)
+    if args.command == "verify-hourly-feature":
+        return verify_hourly_feature(args.dataset, args.slot, allow_create=args.allow_create)
     dataset = Dataset(args.dataset, lambda: hosted_project().get_dataset_api())
     if args.command == "get":
         return 0 if dataset.get(args.identity, args.path) else 3
@@ -370,6 +413,9 @@ def main(argv=None):
     probe.add_argument("slot", type=timestamp)
     verifier = subcommands.add_parser("verify-capture")
     verifier.add_argument("slot", type=_readback_slot)
+    hourly = subcommands.add_parser("verify-hourly-feature")
+    hourly.add_argument("slot", type=_readback_slot)
+    hourly.add_argument("--allow-create", action="store_true")
     for command in ("features", "issue", "issue-marker", "smoke"):
         subcommands.add_parser(command).add_argument("path", type=Path)
     args = parser.parse_args(argv)

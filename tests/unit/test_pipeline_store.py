@@ -1,3 +1,4 @@
+import base64
 import json
 import logging
 import sys
@@ -332,12 +333,13 @@ def test_verify_capture_is_read_only(
         ("Resources/another-project", pipeline_store.READBACK_SLOT, True),
     ],
 )
-def test_verify_capture_rejects_unapproved_scope(monkeypatch, target, slot, confirmed):
+@pytest.mark.parametrize("command", ["verify-capture", "verify-hourly-feature"])
+def test_qualification_rejects_unapproved_scope(monkeypatch, target, slot, confirmed, command):
     def reject_connection():
         pytest.fail("Unapproved verification tried to connect")
 
     monkeypatch.setattr(pipeline_store, "hosted_project", reject_connection)
-    args = ["--dataset", target, "verify-capture", slot]
+    args = ["--dataset", target, command, slot]
     if confirmed:
         args.insert(2, "--owner-confirmed")
     with pytest.raises(SystemExit) as stop:
@@ -345,8 +347,9 @@ def test_verify_capture_rejects_unapproved_scope(monkeypatch, target, slot, conf
     assert stop.value.code != 0
 
 
-def test_readback_workflow_guards_and_dispatch_command():
-    path = Path(__file__).resolve().parents[2] / ".github/workflows/verify-capture.yml"
+@pytest.mark.parametrize("command", ["verify-capture", "verify-hourly-feature"])
+def test_qualification_workflow_guards_and_dispatch_command(command):
+    path = Path(__file__).resolve().parents[2] / ".github/workflows" / f"{command}.yml"
     workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     assert set(workflow["on"]) == {"workflow_dispatch"}
     assert workflow["on"]["workflow_dispatch"]["inputs"]["confirmed"]["default"] == "false"
@@ -369,6 +372,211 @@ def test_readback_workflow_guards_and_dispatch_command():
     assert checkout["with"]["persist-credentials"] == "false"
     assert python["with"]["python-version"] == "3.13"
     assert "--require-hashes -r requirements/store-linux.txt" in install["run"]
-    assert verify["env"] == {"HOPSWORKS_API_KEY": "${{ secrets.HOPSWORKS_SMOKE_API_KEY }}"}
+    env = {"HOPSWORKS_API_KEY": "${{ secrets.HOPSWORKS_SMOKE_API_KEY }}"}
+    if command == "verify-hourly-feature":
+        create = workflow["on"]["workflow_dispatch"]["inputs"]["allow_create"]
+        assert create["type"] == "boolean" and create["default"] == "false"
+        env["ALLOW_CREATE"] = "${{ inputs.allow_create }}"
+        assert "[[ \"$ALLOW_CREATE\" == 'true' ]]" in verify["run"]
+        assert "args+=(--allow-create)" in verify["run"]
+    assert verify["env"] == env
     assert 'atmosiq.pipeline_store --dataset "$PIPELINE_DATASET"' in verify["run"]
-    assert '--owner-confirmed verify-capture "$REQUESTED_SLOT"' in verify["run"]
+    assert f'--owner-confirmed {command} "$REQUESTED_SLOT"' in verify["run"]
+
+
+@pytest.mark.parametrize(
+    ("case", "stage", "expected_writes", "expected_reads"),
+    [
+        ("existing", None, 2, [0, 1, 2]),
+        ("empty", None, 2, [0, 1, 2]),
+        ("create", None, 2, [1, 2]),
+        ("absent", "feature_group_lookup", 0, []),
+        ("lookup_failure", "feature_group_lookup", 0, []),
+        ("schema", "schema_validation", 0, []),
+        ("conflict", "canonical_validation", 0, [0]),
+        ("extra", "canonical_validation", 0, [0]),
+        ("incomplete", "response_normalization", 0, [0]),
+        ("feature_integrity", "capture_provenance", 0, []),
+        ("first_missing", "durable_readback", 1, [0, 1]),
+        ("first_query_error", "readback_query", 1, [0, 1]),
+        ("repeat_duplicate", "canonical_validation", 2, [0, 1, 2]),
+    ],
+)
+def test_hourly_feature_qualification(
+    approved_capture, monkeypatch, capsys, case, stage, expected_writes, expected_reads
+):
+    slot, capture, _ = approved_capture
+    group = feature_store.FEATURES
+    feature = base64.b64decode(json.loads(capture)["files"]["features.json"], validate=True)
+    monkeypatch.setattr(
+        pipeline_store,
+        "FEATURE_SHA256",
+        "0" * 64 if case == "feature_integrity" else sha256(feature).hexdigest(),
+    )
+    source = json.loads(feature)
+    row = feature_store.feature_record(source)
+    frame = feature_store.make_frame(feature_store.checked_rows(group, [row]), group.columns)
+    empty = frame.iloc[:0]
+    persisted = empty if case in {"empty", "create", "absent"} else frame
+    path = f"{pipeline_store.READBACK_DATASET}/{key(slot, 'capture.json')}"
+    operations = []
+    reads = []
+    connections = 0
+    writes = 0
+    created = False
+    private = "fixture-key https://example.invalid/?signature=private"
+
+    def get(remote):
+        assert remote == path
+        operations.append("capture_metadata")
+        return {"attributes": {"size": len(capture)}}
+
+    def download(remote, *, local_path, overwrite):
+        assert remote == path and not overwrite
+        operations.append("capture_download")
+        saved = Path(local_path)
+        saved.write_bytes(capture)
+        return saved
+
+    def feature_store_connection(*, expected_project):
+        nonlocal connections
+        assert expected_project == pipeline_store.READBACK_PROJECT
+        assert operations[:2] == ["capture_metadata", "capture_download"]
+        connection = connections
+        connections += 1
+
+        def read(*, read_options):
+            assert connection == writes
+            assert read_options == {"arrow_flight_config": {"timeout": 35}}
+            reads.append(connection)
+            operations.append(f"read_{connection}")
+            if case == "first_query_error" and writes == 1:
+                print(private)
+                raise TimeoutError(private)
+            if case == "first_missing" and writes == 1:
+                return empty
+            if case == "repeat_duplicate" and writes == 2:
+                return pd.concat([persisted, persisted], ignore_index=True)
+            if case == "incomplete":
+                return persisted.drop(columns=["track"])
+            changed = persisted.copy()
+            if case == "conflict":
+                changed.loc[0, "hour"] += 1
+            if case == "extra":
+                changed = pd.concat([changed, changed], ignore_index=True)
+                changed.loc[1, "issued_at"] += timedelta(milliseconds=1)
+            return changed
+
+        def lookup(*, name, version):
+            assert (name, version) == (group.name, 1)
+            if case == "lookup_failure":
+                raise ConnectionError(private)
+            if case in {"create", "absent"} and not created:
+                return None
+            return remote_group
+
+        def create(**fields):
+            nonlocal created
+            assert case == "create" and not created
+            assert fields == {
+                "name": group.name,
+                "version": 1,
+                "primary_key": list(group.primary_key),
+                "event_time": "issued_at",
+                "time_travel_format": "DELTA",
+                "online_enabled": False,
+                "stream": False,
+                "statistics_config": False,
+            }
+            operations.append("create_feature_group")
+            created = True
+            return remote_group
+
+        def insert(data, *, operation, write_options):
+            nonlocal persisted, writes
+            assert connection == writes and writes < 2
+            assert operation == "upsert" and write_options == {"wait_for_job": True}
+            pd.testing.assert_frame_equal(data, frame)
+            writes += 1
+            operations.append(f"upsert_{writes}")
+            persisted = data.copy()
+
+        def feature_column(name):
+            assert name == "issue_hour"
+            return IssueHour()
+
+        def filter_rows(predicate):
+            assert predicate == ("issue_hour", slot)
+
+            def limit(count):
+                assert count == 2
+                return SimpleNamespace(read=read)
+
+            return SimpleNamespace(limit=limit)
+
+        types = {"integer": "bigint", "float": "double"}
+        remote_group = SimpleNamespace(
+            name=group.name,
+            version=1,
+            features=[
+                SimpleNamespace(name=name, type=types.get(kind, kind))
+                for name, kind in group.columns.items()
+            ],
+            primary_key=group.primary_key,
+            event_time=group.event_time,
+            time_travel_format="HUDI" if case == "schema" else "DELTA",
+            online_enabled=False,
+            stream=False,
+            partition_key=[],
+            get_feature=feature_column,
+            filter=filter_rows,
+            insert=insert,
+        )
+        return SimpleNamespace(get_feature_group=lookup, create_feature_group=create)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Hourly feature qualification entered a general publication path")
+
+    monkeypatch.setattr(
+        pipeline_store,
+        "hosted_project",
+        lambda: SimpleNamespace(
+            name=pipeline_store.READBACK_PROJECT,
+            get_dataset_api=lambda: SimpleNamespace(get=get, download=download),
+        ),
+    )
+    monkeypatch.setattr(pipeline_store, "hosted_feature_store", feature_store_connection)
+    monkeypatch.setattr(Dataset, "put", forbidden)
+    monkeypatch.setattr(pipeline_store, "publish_issue", forbidden)
+    monkeypatch.setattr(pipeline_store, "publish_markers", forbidden)
+    monkeypatch.setattr(feature_store, "publish_sample", forbidden)
+    args = [
+        "--dataset",
+        pipeline_store.READBACK_DATASET,
+        "--owner-confirmed",
+        "verify-hourly-feature",
+        pipeline_store.READBACK_SLOT,
+    ]
+    if case in {"create", "lookup_failure", "schema", "conflict"}:
+        args.append("--allow-create")
+    if stage:
+        with pytest.raises(SystemExit) as stop:
+            pipeline_store.main(args)
+        assert stop.value.code == 1
+        captured = capsys.readouterr()
+        assert not captured.out and private not in captured.err
+        assert f"stage={stage}" in captured.err
+    else:
+        assert pipeline_store.main(args) == 0
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["group"] == group.name and receipt["version"] == 1
+        assert receipt["group_created"] is created
+        assert receipt["expected_rows"] == receipt["verified_rows"] == 1
+        assert receipt["verified_upserts"] == 2 and receipt["capture_group_writes"] == 0
+        assert receipt["capture_sha256"] == sha256(capture).hexdigest()
+        assert receipt["feature_sha256"] == sha256(feature).hexdigest()
+        assert timestamp(receipt["issued_at_utc"]) >= timestamp(source["issued_at_utc"])
+        assert operations[-4:] == ["upsert_1", "read_1", "upsert_2", "read_2"]
+        pd.testing.assert_frame_equal(persisted, frame)
+    assert not created or case == "create"
+    assert (writes, reads) == (expected_writes, expected_reads)
