@@ -101,7 +101,9 @@ def test_overview_empty_state_and_demo_render(monkeypatch):
     )
     app.run()
     assert not app.exception
-    assert "could not be loaded" in app.warning[0].value
+    assert "No live publication endpoint is configured." in app.warning[0].value
+    assert app.sidebar.button[0].disabled
+    assert len(app.metric) == 0
     app.sidebar.radio(key="mode").set_value("Demonstration").run()
     assert not app.exception
     assert "synthetic" in app.info[0].value

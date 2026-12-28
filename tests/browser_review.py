@@ -29,7 +29,7 @@ def main():
         started = monotonic()
         page.goto(args.url)
         page.get_by_role("heading", name="Lahore overview").wait_for()
-        page.get_by_text("The live publication could not be loaded.").wait_for()
+        page.get_by_text("Source unavailable.", exact=False).wait_for()
         measurements = {"overview_ready_ms": round((monotonic() - started) * 1000), "views": []}
         page.screenshot(path=args.output / "desktop-unavailable.png", full_page=True)
         page.get_by_text("Demonstration", exact=True).click()

@@ -118,9 +118,11 @@ def snapshot_reader(source, lifetime):
 def snapshot():
     if mode == "Demonstration":
         return demo_snapshot()
-    reading = snapshot_reader(os.getenv("ATMOSIQ_SNAPSHOT", ""), cache_lifetime()).read(
-        refresh=refresh_live
-    )
+    empty = {"issue": None, "forecasts": [], "current": [], "activity": []}
+    if not live_source:
+        st.warning("Source unavailable. No live publication endpoint is configured.")
+        return empty
+    reading = snapshot_reader(live_source, cache_lifetime()).read(refresh=refresh_live)
     if reading.error:
         reason = {
             "deadline": "Retrieval deadline exceeded.",
@@ -147,7 +149,7 @@ def snapshot():
     )
     health = "Failed" if reading.error else "Reachable"
     st.caption(f"Connection {health} · Last attempt {attempted} · Last success {successful}")
-    return reading.content or {"issue": None, "forecasts": [], "current": [], "activity": []}
+    return reading.content or empty
 
 
 def notice(content):
@@ -841,7 +843,8 @@ mode = st.sidebar.radio(
     index=1 if st.query_params.get("data") == "demo" else 0,
     key="mode",
 )
-refresh_live = mode == "Live" and st.sidebar.button("Refresh live data")
+live_source = os.getenv("ATMOSIQ_SNAPSHOT", "")
+refresh_live = mode == "Live" and st.sidebar.button("Refresh live data", disabled=not live_source)
 navigation = st.navigation(
     [
         st.Page(overview, title="Overview", default=True),
