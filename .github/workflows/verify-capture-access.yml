@@ -1,0 +1,45 @@
+name: Verify capture project access
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmed:
+        description: Owner authorization for one read-only project lookup
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atmosiq-hosted-lahore
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirmed && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: atmosiq-operations
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install the locked store environment
+        run: |
+          python -m venv .store
+          .store/bin/python -m pip install --require-hashes -r requirements/store-linux.txt
+          .store/bin/python -m pip install --no-deps --no-build-isolation -e .
+          .store/bin/python -m pip check
+      - name: Check the capture credential with one project lookup
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_CAPTURE_API_KEY }}
+          HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
+          HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
+        run: |
+          set -euo pipefail
+          .store/bin/python -m atmosiq.capture_access --owner-confirmed 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
