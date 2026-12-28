@@ -1,0 +1,305 @@
+"""Two protected Groq calls with deterministic fallback and sanitized evidence."""
+
+import argparse
+import json
+import os
+import signal
+from hashlib import sha256
+from http.client import HTTPException
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from atmosiq.alerts import RULES, assess
+from atmosiq.feature_store import (
+    capture_inputs,
+    exception_context,
+    quiet_sdk_output,
+    raw_at_issue,
+)
+from atmosiq.forecast import Issue, forecast
+from atmosiq.ledger import issue_health
+from atmosiq.model_selection import document_hash
+from atmosiq.pipeline_store import (
+    CAPTURE_SHA256,
+    CAPTURE_SIZE,
+    READBACK_DATASET,
+    READBACK_SLOT,
+    key,
+    restore_capture,
+)
+from atmosiq.prospective import _connect
+from atmosiq.qualification import admit, pinned_download
+from atmosiq.registry import routing
+from atmosiq.targets import OUTPUTS
+from atmosiq.time import timestamp
+
+MODEL = "openai/gpt-oss-20b"
+ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+TIMEOUT = 5
+MAX_RESPONSE = 16_384
+FIXTURE_SHA256 = "8cab50835b39649d304f3d67ed37ee527e11d0bd3b146fc21bfeec64b1cbe76a"
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, new_url):
+        return None
+
+
+def _deadline(signum, frame):
+    raise TimeoutError("structured wording request exceeded its deadline")
+
+
+def transport(prompt, key):
+    payload = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": json.dumps(prompt, sort_keys=True)}],
+        "response_format": {"type": "json_object"},
+        "reasoning_effort": "low",
+        "max_completion_tokens": 256,
+    }
+    request = Request(
+        ENDPOINT,
+        data=json.dumps(payload).encode(),
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+    )
+    previous_handler = signal.signal(signal.SIGALRM, _deadline)
+    signal.setitimer(signal.ITIMER_REAL, TIMEOUT)
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=TIMEOUT) as response:
+            data = response.read(MAX_RESPONSE + 1)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+    if len(data) > MAX_RESPONSE:
+        raise ValueError("response exceeded the bound")
+    return json.loads(json.loads(data)["choices"][0]["message"]["content"])
+
+
+def evaluate(fixture, send):
+    records = []
+    for phase in ("alert", "report"):
+        prompt = fixture["proposed_protected_prompts"][phase]
+        facts = prompt.get("facts", ())
+        default = (
+            {"choice": 0}
+            if phase == "alert"
+            else {
+                "choice": 0,
+                "fact_order": list(range(len(facts))),
+            }
+        )
+        start = monotonic()
+        failure, status_code = None, None
+        try:
+            reply = send(prompt)
+            if (
+                not isinstance(reply, dict)
+                or set(reply) != set(default)
+                or type(reply["choice"]) is not int
+                or not 0 <= reply["choice"] < len(prompt["headlines"])
+            ):
+                raise ValueError("invalid structured headline")
+            if phase == "report":
+                indices = reply["fact_order"]
+                if (
+                    not isinstance(indices, list)
+                    or any(type(index) is not int for index in indices)
+                    or sorted(indices) != default["fact_order"]
+                ):
+                    raise ValueError("the report must retain each fact exactly once")
+        except HTTPError as error:
+            status_code, failure = error.code, "provider_http_failure"
+            error.close()
+        except (OSError, URLError, HTTPException):
+            failure = "request_failed"
+        except (ValueError, KeyError, TypeError, IndexError):
+            failure = "invalid_response"
+        used = default if failure else reply
+        records.append(
+            {
+                "phase": phase,
+                "prompt": prompt,
+                "accepted_response": None if failure else reply,
+                "headline": prompt["headlines"][used["choice"]],
+                "rendered_facts": [facts[index] for index in used.get("fact_order", ())],
+                "assessment": prompt.get("subject") if phase == "alert" else None,
+                "latency_ms": round((monotonic() - start) * 1000),
+                "status": failure or "accepted",
+                "http_status": status_code,
+            }
+        )
+        if failure:
+            break
+    return records
+
+
+def self_test(fixture):
+    def mock(prompt):
+        result = {"choice": 1}
+        if "facts" in prompt:
+            result["fact_order"] = list(reversed(range(len(prompt["facts"]))))
+        return result
+
+    records = evaluate(fixture, mock)
+    assert len(records) == 2 and all(row["status"] == "accepted" for row in records)
+    assert records[0]["assessment"]["severity_already_assessed"] == 3
+    assert sorted(records[1]["rendered_facts"]) == sorted(records[1]["prompt"]["facts"])
+
+    def timeout(prompt):
+        raise TimeoutError("synthetic transport detail")
+
+    failed = evaluate(fixture, timeout)
+    assert len(failed) == 1 and failed[0]["status"] == "request_failed"
+    assert (
+        failed[0]["accepted_response"] is None
+        and failed[0]["assessment"] == records[0]["assessment"]
+    )
+    assert failed[0]["headline"] == failed[0]["prompt"]["headlines"][0]
+
+    def bad_order(prompt):
+        response = mock(prompt)
+        if "facts" in prompt:
+            response["fact_order"] = [0] * len(prompt["facts"])
+        return response
+
+    rejected = evaluate(fixture, bad_order)
+    assert len(rejected) == 2 and rejected[1]["status"] == "invalid_response"
+    assert rejected[1]["rendered_facts"] == rejected[1]["prompt"]["facts"]
+    print("Verified two simulated calls, deterministic timeout fallback, and schema rejection.")
+
+
+def capture_fixture(marker):
+    from atmosiq.agents import forecast_highlights
+
+    policy = routing()
+    records = capture_inputs(raw_at_issue(marker, include_horizons=True))
+    issue = Issue(
+        "lahore",
+        timestamp(READBACK_SLOT),
+        max(row.published_issue_at for row in records),
+        policy.version,
+    )
+    forecasts = [
+        item.row(issue) for item in forecast(issue, policy, records, {}, provider_fallback=OUTPUTS)
+    ]
+    (rule,) = (rule for rule in RULES if rule.name == "us_aqi")
+    hazard = assess(forecasts, rule, as_of=issue.cutoff)
+    maximum = max(hazard["triggers"], key=lambda item: item["value"])
+    facts = [
+        f"{item['output'].replace('_', ' ')}: {item['low']:g} to {item['peak']:g} "
+        f"{item['unit']}. Peak valid time {item['peak_time']}."
+        for item in forecast_highlights(forecasts)
+    ]
+    return {
+        "capture_sha256": CAPTURE_SHA256,
+        "slot": READBACK_SLOT,
+        "data_mode": "provider fallback and persistence from a retained capture",
+        "live_groq_calls": 0,
+        "alerts": [{"rule": rule.name, "severity": hazard["severity"]}],
+        "report": {
+            "forecast_keys": len(forecasts),
+            "health": issue_health("completed", forecasts),
+            "numeric_values": sum(row["value"] is not None for row in forecasts),
+        },
+        "proposed_protected_prompts": {
+            "alert": {
+                "instruction": (
+                    "Select a headline index. Return only a JSON object with key choice."
+                ),
+                "headlines": ["Lahore air quality advisory", "Air quality outlook for Lahore"],
+                "subject": {
+                    "rule": hazard["rule"],
+                    "severity_already_assessed": hazard["severity"],
+                    "thresholds_fixed_by_atmosiq": hazard["thresholds"],
+                    "peak_forecast": {
+                        "value": maximum["value"],
+                        "unit": hazard["unit"],
+                        "valid_time": maximum["valid_time"],
+                        "model": maximum["model"],
+                    },
+                    "source_class": "provider modeled estimate",
+                },
+            },
+            "report": {
+                "instruction": (
+                    "Choose a headline and order every forecast fact for a useful report. "
+                    "Return choice and fact_order as JSON indices, using each fact exactly once."
+                ),
+                "headlines": ["Lahore forecast report", "Lahore weather and air-quality outlook"],
+                "facts": facts,
+            },
+        },
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("fetch", "prepare", "send", "offline"))
+    parser.add_argument("fixture", type=Path)
+    parser.add_argument("evidence", type=Path, nargs="?")
+    args = parser.parse_args()
+    try:
+        if args.operation != "offline":
+            admit()
+        slot = timestamp(READBACK_SLOT)
+        if args.operation == "fetch":
+            path = f"{READBACK_DATASET}/{key(slot, 'capture.json')}"
+            with quiet_sdk_output(close_connection=True):
+                _, client = _connect()
+                data = pinned_download(client, path, CAPTURE_SIZE, CAPTURE_SHA256)
+            with args.fixture.open("xb") as output:
+                output.write(data)
+            return 0
+        if args.operation == "prepare":
+            raw = args.fixture.read_bytes()
+            if sha256(raw).hexdigest() != CAPTURE_SHA256 or args.evidence is None:
+                raise ValueError("approved capture and new packet path required")
+            with TemporaryDirectory() as work:
+                marker = restore_capture(Path(work), slot, json.loads(raw))
+                fixture = capture_fixture(marker)
+        else:
+            fixture = json.loads(args.fixture.read_bytes())
+        if document_hash(fixture) != FIXTURE_SHA256:
+            raise ValueError("fixture differs from the approved one")
+        if args.operation == "prepare":
+            with args.evidence.open("x", encoding="utf-8") as output:
+                json.dump(fixture, output)
+            return 0
+        if args.operation == "offline":
+            self_test(fixture)
+            return 0
+        groq_key = os.getenv("GROQ_API_KEY")
+        if not groq_key or args.evidence is None:
+            raise ValueError("protected Groq credential and private evidence path required")
+        with args.evidence.open("x", encoding="utf-8") as output:
+            records = evaluate(fixture, lambda prompt: transport(prompt, groq_key))
+            json.dump(records, output, indent=2)
+        summary = [
+            {
+                **{
+                    key: row[key]
+                    for key in (
+                        "phase",
+                        "status",
+                        "http_status",
+                        "latency_ms",
+                        "accepted_response",
+                    )
+                },
+                "prompt_sha256": document_hash(row["prompt"]),
+                "rendered_facts": len(row["rendered_facts"]),
+            }
+            for row in records
+        ]
+        print(json.dumps({"model": MODEL, "attempts": len(records), "calls": summary}, indent=2))
+        return int(len(records) != 2 or any(row["status"] != "accepted" for row in records))
+    except Exception as error:
+        print(f"stage=wording_{args.operation} {exception_context(error)}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
