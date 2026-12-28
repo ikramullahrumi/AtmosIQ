@@ -212,6 +212,77 @@ def test_exception_context_ignores_unstructured_codes_and_cycles():
     assert feature_store.exception_context(error) == "exception=ValueError causes=OSError"
 
 
+def test_sdk_handler_does_not_keep_the_cli_sink(monkeypatch, capsys):
+    sdk_logger = logging.getLogger("hsfs.fixture.cleanup")
+    handler = None
+
+    def quiet_command(args):
+        nonlocal handler
+        handler = logging.StreamHandler(sys.stderr)
+        sdk_logger.addHandler(handler)
+        raise ValueError("SDK output is private")
+
+    monkeypatch.setattr(pipeline_store, "_run_command", quiet_command)
+    with pytest.raises(SystemExit):
+        pipeline_store.main(["--dataset", "Resources/fixture", "get", "capture", "file"])
+    assert handler is not None and handler not in sdk_logger.handlers
+    assert handler.stream.closed
+    output = capsys.readouterr()
+    assert "exception=ValueError" in output.err
+    assert "SDK output is private" not in output.err
+
+
+@pytest.mark.parametrize("field", ["features", "primary_key"])
+def test_schema_reports_missing_sdk_sequences(field):
+    remote = SimpleNamespace(features=[], primary_key=[])
+    setattr(remote, field, None)
+    with pytest.raises(feature_store.StoreValidationFailure) as failure:
+        feature_store._validate_group_metadata(remote, feature_store.FEATURES, phase="admission")
+    assert failure.value.stage == "hourly_metadata_validation"
+    assert str(failure.value).endswith(
+        f"hourly feature group admission metadata has no {field} sequence"
+    )
+
+
+@pytest.mark.parametrize("primary_failure", [True, False])
+def test_hourly_cli_closes_sdk_without_disclosing_cleanup_errors(
+    monkeypatch, capsys, primary_failure
+):
+    events = []
+
+    def operation(args):
+        events.append(args.command)
+        if primary_failure:
+            raise ValueError("private primary failure")
+        return {"hosted_writes": 0}
+
+    def logout():
+        events.append("logout")
+        assert not sys.stderr.closed
+        raise OSError("private cleanup failure")
+
+    monkeypatch.setattr(pipeline_store, "_run_command", operation)
+    monkeypatch.setitem(sys.modules, "hopsworks", SimpleNamespace(logout=logout))
+    with pytest.raises(SystemExit):
+        pipeline_store.main(
+            [
+                "--dataset",
+                pipeline_store.READBACK_DATASET,
+                "--owner-confirmed",
+                "inspect-hourly-feature",
+                pipeline_store.READBACK_SLOT,
+            ]
+        )
+    assert events == ["inspect-hourly-feature", "logout"]
+    output = capsys.readouterr()
+    assert "private" not in output.err and not output.out
+    if primary_failure:
+        assert "exception=ValueError" in output.err
+        assert "stage=connection_cleanup" not in output.err
+    else:
+        assert "stage=connection_cleanup exception=OSError" in output.err
+
+
 def test_fresh_connection_reports_nested_authentication_stage():
     with pytest.raises(feature_store.StoreFailure) as failure:
         with feature_store._store_stage("fresh_connection", feature_store.CAPTURES):
@@ -435,7 +506,9 @@ def test_verify_capture_is_read_only(
         ("Resources/another-project", pipeline_store.READBACK_SLOT, True),
     ],
 )
-@pytest.mark.parametrize("command", ["verify-capture", "verify-hourly-feature"])
+@pytest.mark.parametrize(
+    "command", ["verify-capture", "verify-hourly-feature", "inspect-hourly-feature"]
+)
 def test_qualification_rejects_unapproved_scope(monkeypatch, target, slot, confirmed, command):
     def reject_connection():
         pytest.fail("Unapproved verification tried to connect")
@@ -486,20 +559,47 @@ def test_qualification_workflow_guards_and_dispatch_command(command):
     assert f'--owner-confirmed {command} "$REQUESTED_SLOT"' in verify["run"]
 
 
+def test_hourly_inspection_workflow_is_manual_and_read_only():
+    path = Path(".github/workflows/inspect-hourly-feature.yml")
+    workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["concurrency"] == {
+        "group": "atmosiq-hosted-lahore",
+        "cancel-in-progress": "false",
+    }
+    job = workflow["jobs"]["inspect"]
+    assert job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == "10"
+    assert job["environment"] == "atmosiq-operations" and "env" not in job
+    assert job["if"] == (
+        "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' "
+        "&& inputs.confirmed && github.run_attempt == 1"
+    )
+    assert "--require-hashes -r requirements/store-linux.txt" in job["steps"][-2]["run"]
+    step = job["steps"][-1]
+    assert step["env"]["HOPSWORKS_API_KEY"] == "${{ secrets.HOPSWORKS_SMOKE_API_KEY }}"
+    assert "inspect-hourly-feature '2026-12-23T03:00:00Z'" in step["run"]
+    assert "verify-hourly-feature" not in step["run"] and "--allow-create" not in step["run"]
+
+
 @pytest.mark.parametrize(
     ("case", "stage", "expected_writes", "expected_reads"),
     [
         ("existing", None, 2, [0, 1, 2]),
+        ("inspect_existing", None, 0, [0]),
+        ("inspect_absent", None, 0, []),
         ("empty", None, 2, [0, 1, 2]),
         ("create", None, 2, [1, 2]),
         ("absent", "feature_group_lookup", 0, []),
         ("lookup_failure", "feature_group_lookup", 0, []),
-        ("schema", "schema_validation", 0, []),
+        ("row_encoding", "hourly_row_validation", 0, []),
+        ("schema", "hourly_metadata_validation", 0, []),
         ("conflict", "canonical_validation", 0, [0]),
         ("extra", "canonical_validation", 0, [0]),
         ("incomplete", "response_normalization", 0, [0]),
         ("feature_integrity", "capture_provenance", 0, []),
         ("first_missing", "durable_readback", 1, [0, 1]),
+        ("readback_schema", "hourly_metadata_validation", 1, [0]),
         ("first_query_error", "readback_query", 1, [0, 1]),
         ("repeat_duplicate", "canonical_validation", 2, [0, 1, 2]),
     ],
@@ -527,6 +627,12 @@ def test_hourly_feature_qualification(
     writes = 0
     created = False
     private = "fixture-key https://example.invalid/?signature=private"
+
+    def unsupported_frame(*args):
+        raise TypeError(private)
+
+    if case == "row_encoding":
+        monkeypatch.setattr(feature_store, "make_frame", unsupported_frame)
 
     def get(remote):
         assert remote == path
@@ -573,7 +679,7 @@ def test_hourly_feature_qualification(
             assert (name, version) == (group.name, 1)
             if case == "lookup_failure":
                 raise ConnectionError(private)
-            if case in {"create", "absent"} and not created:
+            if case in {"create", "absent", "inspect_absent"} and not created:
                 return None
             return remote_group
 
@@ -626,7 +732,9 @@ def test_hourly_feature_qualification(
             ],
             primary_key=group.primary_key,
             event_time=group.event_time,
-            time_travel_format="HUDI" if case == "schema" else "DELTA",
+            time_travel_format=(
+                "HUDI" if case == "schema" or (case == "readback_schema" and writes) else "DELTA"
+            ),
             online_enabled=False,
             stream=False,
             partition_key=[],
@@ -656,7 +764,7 @@ def test_hourly_feature_qualification(
         "--dataset",
         pipeline_store.READBACK_DATASET,
         "--owner-confirmed",
-        "verify-hourly-feature",
+        "inspect-hourly-feature" if case.startswith("inspect_") else "verify-hourly-feature",
         pipeline_store.READBACK_SLOT,
     ]
     if case in {"create", "lookup_failure", "schema", "conflict"}:
@@ -668,6 +776,17 @@ def test_hourly_feature_qualification(
         captured = capsys.readouterr()
         assert not captured.out and private not in captured.err
         assert f"stage={stage}" in captured.err
+        if case in {"schema", "readback_schema"}:
+            phase = "admission" if case == "schema" else "readback"
+            assert f"metadata mismatch ({phase})" in captured.err
+        if case == "row_encoding":
+            assert connections == 0 and "exception=TypeError" in captured.err
+    elif case.startswith("inspect_"):
+        assert pipeline_store.main(args) == 0
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["group_exists"] is (case == "inspect_existing")
+        assert receipt["verified_rows"] == int(case == "inspect_existing")
+        assert receipt["feature_columns"] == 230 and receipt["hosted_writes"] == 0
     else:
         assert pipeline_store.main(args) == 0
         receipt = json.loads(capsys.readouterr().out)

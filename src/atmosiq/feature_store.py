@@ -1,9 +1,11 @@
 """Versioned offline Feature Store contracts and a small readback check."""
 
 import json
+import logging
 import os
 import re
-from contextlib import contextmanager
+import sys
+from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from math import isfinite
@@ -24,6 +26,48 @@ class Group:
     event_time: str
     columns: dict[str, str]
     nullable: tuple[str, ...]
+
+
+def _logout_sdk():
+    sdk = sys.modules.get("hopsworks")
+    if sdk is not None:
+        sdk.logout()
+
+
+@contextmanager
+def quiet_sdk_output(*, close_connection=False):
+    previous = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        with (
+            open(os.devnull, "w", encoding="utf-8") as sink,
+            redirect_stdout(sink),
+            redirect_stderr(sink),
+        ):
+            try:
+                yield
+            except BaseException:
+                if close_connection:
+                    # Preserve the primary operation failure if SDK teardown also fails.
+                    with suppress(Exception):
+                        _logout_sdk()
+                raise
+            else:
+                if close_connection:
+                    with _store_stage("connection_cleanup"):
+                        _logout_sdk()
+            finally:
+                # SDK loggers may retain stderr and write during interpreter shutdown.
+                loggers = (logging.root, *logging.root.manager.loggerDict.copy().values())
+                for logger in loggers:
+                    if not isinstance(logger, logging.Logger):
+                        continue
+                    for handler in logger.handlers[:]:
+                        if getattr(handler, "stream", None) is sink:
+                            logger.removeHandler(handler)
+                            handler.close()
+    finally:
+        logging.disable(previous)
 
 
 def exception_context(error):
@@ -117,7 +161,11 @@ def _store_stage(stage, group=None):
     except Exception as error:
         if stage == "upsert_execution":
             stage = _insert_failure_stage(error)
-        failure = StoreValidationFailure if stage == "schema_validation" else StoreFailure
+        failure = (
+            StoreValidationFailure
+            if stage in ("schema_validation", "hourly_metadata_validation")
+            else StoreFailure
+        )
         raise failure(stage, error, group) from None
 
 
@@ -617,25 +665,40 @@ def hosted_feature_store(*, expected_project=None):
         return project.get_feature_store()
 
 
-def _validate_group_metadata(remote, group):
-    with _store_stage("schema_validation", group):
+def _validate_group_metadata(remote, group, *, phase="readback"):
+    stage = "hourly_metadata_validation" if group is FEATURES else "schema_validation"
+    with _store_stage(stage, group):
         # make_frame uses nullable Int64 and Float64 pandas dtypes.
         numeric_types = {"integer": "bigint", "float": "double"}
         sdk_types = {name: numeric_types.get(kind, kind) for name, kind in group.columns.items()}
-        fields = {feature.name: feature.type for feature in remote.features}
+        label = "capture" if group is CAPTURES else "hourly feature"
+        features = getattr(remote, "features", None)
+        primary_key = getattr(remote, "primary_key", None)
+        for name, value in (("features", features), ("primary_key", primary_key)):
+            if not isinstance(value, list | tuple):
+                raise StoreValidationFailure(
+                    stage,
+                    TypeError(),
+                    group,
+                    f"{label} group {phase} metadata has no {name} sequence",
+                )
+        fields = {feature.name: feature.type for feature in features}
         if (
             (remote.name, remote.version) != (group.name, group.version)
-            or tuple(remote.primary_key) != group.primary_key
+            or tuple(primary_key) != group.primary_key
             or remote.event_time != group.event_time
+            or len(features) != len(fields)
             or fields != sdk_types
             or remote.time_travel_format != "DELTA"
             or remote.online_enabled
             or remote.stream
             or remote.partition_key
         ):
-            label = "capture" if group is CAPTURES else "hourly feature"
             raise StoreValidationFailure(
-                "schema_validation", ValueError(), group, f"{label} group metadata mismatch"
+                stage,
+                ValueError(),
+                group,
+                f"{label} group metadata mismatch ({phase})",
             )
 
 
@@ -659,14 +722,39 @@ def read_capture_rows(slot, checked):
     return verified
 
 
-def qualify_hourly_feature(slot, row, connect, *, allow_create):
-    """Upsert one hourly feature twice, verifying each write from a new connection."""
+def _hourly_frame(slot, row):
     group = FEATURES
-    with _store_stage("schema_validation", group):
+    with _store_stage("hourly_row_validation", group):
         checked = checked_rows(group, [row])
         if checked[0]["issue_hour"] != slot or checked[0]["track"] != "verified":
             raise ValueError("expected the verified feature for the approved issue")
-        frame = make_frame(checked, group.columns)
+        return checked, make_frame(checked, group.columns)
+
+
+def inspect_hourly_feature(slot, row, connect):
+    """Validate the exact hourly projection and inspect its group without mutations."""
+    group = FEATURES
+    checked, frame = _hourly_frame(slot, row)
+    remote = _lookup_group(connect(), group, allow_missing=True)
+    verified = []
+    if remote is not None:
+        _validate_group_metadata(remote, group, phase="inspection")
+        saved = _issue_frame(remote, group, slot, 2)
+        verified = _verify_rows(group, checked, saved, exact=True, allow_empty=True)
+    return {
+        "group": group.name,
+        "version": group.version,
+        "feature_columns": len(frame.columns),
+        "group_exists": remote is not None,
+        "verified_rows": len(verified),
+        "hosted_writes": 0,
+    }
+
+
+def qualify_hourly_feature(slot, row, connect, *, allow_create):
+    """Upsert one hourly feature twice, verifying each write from a new connection."""
+    group = FEATURES
+    checked, frame = _hourly_frame(slot, row)
 
     store = connect()
     remote = _lookup_group(store, group, allow_missing=True)
@@ -688,7 +776,7 @@ def qualify_hourly_feature(slot, row, connect, *, allow_create):
                 statistics_config=False,
             )
     else:
-        _validate_group_metadata(remote, group)
+        _validate_group_metadata(remote, group, phase="admission")
         saved = _issue_frame(remote, group, slot, 2)
         _verify_rows(group, checked, saved, exact=True, allow_empty=True)
 

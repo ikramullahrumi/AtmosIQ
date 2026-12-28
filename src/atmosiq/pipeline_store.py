@@ -2,10 +2,9 @@
 
 import argparse
 import json
-import logging
 import os
 import re
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager
 from functools import partial
 from hashlib import sha256
 from pathlib import Path
@@ -25,8 +24,10 @@ from atmosiq.feature_store import (
     hosted_feature_store,
     hosted_project,
     hosted_samples,
+    inspect_hourly_feature,
     ledger_sample,
     qualify_hourly_feature,
+    quiet_sdk_output,
     raw_at_issue,
     read_capture_rows,
 )
@@ -326,7 +327,7 @@ def verify_capture(dataset, slot):
     }
 
 
-def verify_hourly_feature(dataset, slot, *, allow_create):
+def verify_hourly_feature(dataset, slot, *, allow_create=False, read_only=False):
     started = monotonic()
     with (
         _qualification_capture(dataset, slot, FEATURES) as marker,
@@ -340,7 +341,10 @@ def verify_hourly_feature(dataset, slot, *, allow_create):
             )
         row = feature_record(json.loads(data))
     connect = partial(hosted_feature_store, expected_project=READBACK_PROJECT)
-    result = qualify_hourly_feature(slot, row, connect, allow_create=allow_create)
+    if read_only:
+        result = inspect_hourly_feature(slot, row, connect)
+    else:
+        result = qualify_hourly_feature(slot, row, connect, allow_create=allow_create)
     return {
         **result,
         "slot": READBACK_SLOT,
@@ -357,6 +361,8 @@ def _run_command(args):
         return verify_capture(args.dataset, args.slot)
     if args.command == "verify-hourly-feature":
         return verify_hourly_feature(args.dataset, args.slot, allow_create=args.allow_create)
+    if args.command == "inspect-hourly-feature":
+        return verify_hourly_feature(args.dataset, args.slot, read_only=True)
     if args.command == "capture":
         from atmosiq.prospective import capture
 
@@ -422,6 +428,8 @@ def main(argv=None):
     hourly = subcommands.add_parser("verify-hourly-feature")
     hourly.add_argument("slot", type=_readback_slot)
     hourly.add_argument("--allow-create", action="store_true")
+    inspect = subcommands.add_parser("inspect-hourly-feature")
+    inspect.add_argument("slot", type=_readback_slot)
     capture = subcommands.add_parser("capture")
     capture.add_argument("phase", choices=("inspect", "collect", "store"))
     capture.add_argument("slot", type=capture_slot)
@@ -432,17 +440,13 @@ def main(argv=None):
         subcommands.add_parser(command).add_argument("path", type=Path)
     args = parser.parse_args(argv)
     if args.command not in ("get", "recover") and not args.owner_confirmed:
-        if args.command == "verify-capture":
+        if args.command in ("verify-capture", "inspect-hourly-feature"):
             parser.error("read-only qualification requires confirmed owner authorization")
         parser.error("hosted writes require confirmed owner authorization")
-    previous_logging = logging.root.manager.disable
     try:
         # The SDK can print URLs or log exceptions before returning control to the CLI.
-        logging.disable(logging.CRITICAL)
-        with (
-            open(os.devnull, "w", encoding="utf-8") as sink,
-            redirect_stdout(sink),
-            redirect_stderr(sink),
+        with quiet_sdk_output(
+            close_connection=args.command in ("verify-hourly-feature", "inspect-hourly-feature")
         ):
             result = _run_command(args)
         if isinstance(result, dict):
@@ -457,8 +461,6 @@ def main(argv=None):
         parser.exit(
             1, f"Hosted pipeline {args.command} failed{slot} {stage}{exception_context(exc)}\n"
         )
-    finally:
-        logging.disable(previous_logging)
 
 
 if __name__ == "__main__":
