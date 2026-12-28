@@ -1,0 +1,47 @@
+name: Inspect hosted hourly feature
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmed:
+        description: Owner authorization for one read-only hourly inspection
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atmosiq-hosted-lahore
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.confirmed && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: atmosiq-operations
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install the locked store environment
+        run: |
+          python -m venv .store
+          .store/bin/python -m pip install --require-hashes -r requirements/store-linux.txt
+          .store/bin/python -m pip install --no-deps --no-build-isolation -e .
+          .store/bin/python -m pip check
+      - name: Check the exact retained hourly feature without writes
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_SMOKE_API_KEY }}
+          HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
+          HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
+          PIPELINE_DATASET: ${{ vars.ATMOSIQ_PIPELINE_DATASET }}
+        run: |
+          set -euo pipefail
+          .store/bin/python -m atmosiq.pipeline_store --dataset "$PIPELINE_DATASET" \
+            --owner-confirmed inspect-hourly-feature '2026-12-23T03:00:00Z' 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"

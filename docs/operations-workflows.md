@@ -263,3 +263,28 @@ Offline compaction reduced the copy to 30.83 MB raw and 1.05 MB compressed.
 The hourly workflow keeps the existing checkpoint path. Use the measurements
 to size a bounded pilot and verify sustained growth, account limits and
 cross-runner recovery with the owner before enabling schedules.
+
+## Hourly feature qualification diagnostics
+
+After release and execution approval, the manual **Inspect hosted hourly
+feature** workflow runs on `main` in `atmosiq-operations`. It requires
+`confirmed=true`, an owner-reviewed deployment and the existing smoke
+credential. Its job has a 10-minute maximum. It pins
+`inspect-hourly-feature 2026-12-23T03:00:00Z` and the approved
+`Resources/atmosiq-pilot` dataset. The command verifies the original capture and
+feature bytes before making the exact 230-column projection. It reads metadata
+for `lahore_hourly_features` v1 and, when present, validates the same-slot
+rows. An absent group or zero matching rows are observations. This command
+performs no hosted writes.
+
+An `hourly_row_validation` failure identifies the projection or frame.
+`hourly_metadata_validation` identifies hosted metadata, with admission and
+readback named for a schema mismatch. Readback query, response normalization,
+canonical verification and durable completeness retain their own diagnostics.
+The hourly CLI closes the SDK connection while logging is suppressed and
+preserves the primary failure if cleanup also fails. Reports expose exception
+classes and structured service codes. They exclude provider text and credentials.
+
+The earlier hosted `schema_validation / TypeError` remains unresolved. Local
+projection and a later absent-group inspection do not identify its original
+operand. A hosted write qualification requires separate authorization.
