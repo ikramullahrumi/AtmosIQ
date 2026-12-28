@@ -12,13 +12,114 @@ import pytest
 import yaml
 from test_operational import clock_after, fixture_fetch, payload
 
-from atmosiq import feature_store, pipeline_store, prospective
+from atmosiq import capture_access, feature_store, pipeline_store, prospective
 from atmosiq.ingestion import operational
 from atmosiq.ingestion.providers import open_meteo
 from atmosiq.mlops import capture_bundle, key
 from atmosiq.pipeline_store import Dataset
 from atmosiq.publication import canonical
 from atmosiq.time import HOUR, timestamp
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "diagnostic"),
+    [
+        (200, {"projectName": "atmosiq_pilot"}, None),
+        (200, {"projectName": "unexpected-project"}, "exception=ValueError"),
+        (302, {}, "http_status=302"),
+        (401, {"usrMsg": "private-response"}, "http_status=401"),
+        (
+            403,
+            {
+                "errorCode": 320004,
+                "usrMsg": "No valid scope found for this invocation. "
+                "Valid scope for this invocation is: [PROJECT, KAFKA]",
+            },
+            "http_status=403 service_code=320004 accepted_scopes=PROJECT,KAFKA",
+        ),
+        (
+            403,
+            {"errorCode": 320004, "usrMsg": "private-response"},
+            "http_status=403 service_code=320004",
+        ),
+        (429, {}, "http_status=429"),
+    ],
+)
+def test_capture_access_sends_one_authenticated_get(monkeypatch, capsys, status, body, diagnostic):
+    client = pytest.importorskip("hopsworks_common.client.external")
+    from requests import Response
+    from requests.adapters import HTTPAdapter
+
+    monkeypatch.delenv(client.Client.REST_ENDPOINT, raising=False)
+    monkeypatch.setenv("HOPSWORKS_HOST", capture_access.HOST)
+    monkeypatch.setenv("HOPSWORKS_PROJECT", capture_access.PROJECT)
+    monkeypatch.setenv("HOPSWORKS_API_KEY", "fixture-key")
+    requests = []
+
+    def respond(adapter, request, **kwargs):
+        requests.append((request.method, request.url))
+        assert request.headers["Authorization"] == "ApiKey fixture-key"
+        assert kwargs["verify"] is True and kwargs["timeout"] == (5, 20)
+        reply = Response()
+        reply.status_code = status
+        reply.url = request.url
+        reply.request = request
+        reply._content = json.dumps(body).encode()
+        reply._content_consumed = True
+        if status == 302:
+            reply.headers["Location"] = "https://example.invalid/private-response"
+        return reply
+
+    monkeypatch.setattr(HTTPAdapter, "send", respond)
+    if diagnostic is None:
+        assert capture_access.main(["--owner-confirmed"]) == 0
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["http_status"] == 200
+        assert receipt["hosted_writes"] == receipt["provider_requests"] == 0
+    else:
+        with pytest.raises(SystemExit, match="1"):
+            capture_access.main(["--owner-confirmed"])
+        output = capsys.readouterr().err
+        assert diagnostic in output
+        assert "stage=project_lookup" in output
+        assert "fixture-key" not in output and "private-response" not in output
+    assert requests == [
+        (
+            "GET",
+            "https://eu-west.cloud.hopsworks.ai/hopsworks-api/api/project/getProjectInfo/atmosiq_pilot",
+        )
+    ]
+
+
+@pytest.mark.parametrize("args,host", [([], capture_access.HOST), (["--owner-confirmed"], "other")])
+def test_capture_access_rejects_unapproved_target(monkeypatch, args, host):
+    monkeypatch.setenv("HOPSWORKS_HOST", host)
+    monkeypatch.setenv("HOPSWORKS_PROJECT", capture_access.PROJECT)
+    monkeypatch.setenv("HOPSWORKS_API_KEY", "fixture-key")
+    monkeypatch.setattr(
+        capture_access, "project_lookup", lambda key: pytest.fail("unexpected lookup")
+    )
+    with pytest.raises(SystemExit):
+        capture_access.main(args)
+
+
+def test_capture_access_workflow_is_manual_and_protected():
+    workflow = Path(".github/workflows/verify-capture-access.yml")
+    config = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert set(config["on"]) == {"workflow_dispatch"}
+    assert config["permissions"] == {"contents": "read"}
+    job = config["jobs"]["verify"]
+    assert job["environment"] == "atmosiq-operations"
+    assert job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == "10"
+    assert job["if"] == (
+        "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' "
+        "&& inputs.confirmed && github.run_attempt == 1"
+    )
+    assert "requirements/store-linux.txt" in job["steps"][-2]["run"]
+    assert "env" not in job
+    credential = job["steps"][-1]["env"]["HOPSWORKS_API_KEY"]
+    assert credential == "${{ secrets.HOPSWORKS_CAPTURE_API_KEY }}"
+    assert "atmosiq.capture_access --owner-confirmed" in job["steps"][-1]["run"]
 
 
 class FakeDataset:
