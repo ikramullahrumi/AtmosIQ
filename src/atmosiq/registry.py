@@ -148,7 +148,7 @@ def predictors(paths, manifest):
     return adapters
 
 
-def probe_with_python(python, family, path, comparison):
+def probe_with_python(python, family, path, comparison, *, agent_fixture=False):
     process = subprocess.run(
         [
             str(python),
@@ -161,6 +161,7 @@ def probe_with_python(python, family, path, comparison):
             family,
             "--path",
             str(path),
+            *(["--agent-fixture"] if agent_fixture else []),
         ],
         env={
             name: value for name, value in os.environ.items() if not name.startswith("HOPSWORKS_")

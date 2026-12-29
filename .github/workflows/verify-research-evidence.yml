@@ -21,6 +21,7 @@ on:
           - registry-readback
           - recovery
           - wording
+          - groq-access
 
 permissions:
   contents: read
@@ -35,10 +36,10 @@ jobs:
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
       github.repository == 'ikramullahrumi/AtmosIQ' &&
       github.sha == inputs.release_sha && inputs.confirmed && github.run_attempt == 1 &&
-      contains(fromJSON('["register","registry-readback","recovery","wording"]'), inputs.operation)
+      contains(fromJSON('["register","registry-readback","recovery","wording","groq-access"]'), inputs.operation)
     runs-on: ubuntu-latest
     environment: atmosiq-operations
-    timeout-minutes: ${{ inputs.operation == 'recovery' && 25 || inputs.operation == 'wording' && 10 || 15 }}
+    timeout-minutes: ${{ inputs.operation == 'recovery' && 25 || (inputs.operation == 'wording' || inputs.operation == 'groq-access') && 10 || 15 }}
     env:
       HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
       HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
@@ -58,7 +59,7 @@ jobs:
           .store/bin/python -m pip install --no-deps --no-build-isolation -e .
           .store/bin/python -m pip check
       - name: Install the locked inference runtime
-        if: inputs.operation != 'recovery'
+        if: inputs.operation != 'recovery' && inputs.operation != 'groq-access'
         run: |
           set -euo pipefail
           python -m venv .forecast
@@ -107,3 +108,11 @@ jobs:
           umask 077
           .forecast/bin/python -m atmosiq.qualification_wording send "$RUNNER_TEMP/wording.json" \
             "$RUNNER_TEMP/wording-evidence.json" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verify authenticated Groq model metadata access
+        if: inputs.operation == 'groq-access'
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_MODEL: ${{ vars.GROQ_MODEL }}
+        run: |
+          set -euo pipefail
+          .store/bin/python -m atmosiq.qualification_wording access 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
