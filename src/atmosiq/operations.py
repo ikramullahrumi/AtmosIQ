@@ -47,7 +47,8 @@ def local_captures(root):
     captures = []
     for path in sorted(root.glob("*/issue.json")):
         captures.extend(raw_at_issue(path, include_horizons=True))
-    return capture_inputs(captures)
+    # Local capture evidence and the forecast cutoff share the original microsecond precision.
+    return capture_inputs(captures, store_precision=False)
 
 
 def load_inputs(args, issue):
