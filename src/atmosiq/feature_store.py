@@ -381,8 +381,8 @@ def _matches_type(kind: str, value) -> bool:
     return isinstance(value, datetime)
 
 
-def checked_rows(group: Group, rows: list[dict]) -> list[dict]:
-    """Validate schema and domain values before handing a batch to the SDK."""
+def checked_rows(group: Group, rows: list[dict], *, store_precision: bool = True) -> list[dict]:
+    """Validate rows and normalize timestamps for storage unless exact inputs are needed."""
     checked = {}
     for row in rows:
         if row.keys() != group.columns.keys():
@@ -400,9 +400,10 @@ def checked_rows(group: Group, rows: list[dict]) -> list[dict]:
                 raise ValueError(f"{group.name}.{name} requires a non-null {kind}")
             typed[name] = value
         _validate_domain(group, typed)
-        for name, kind in group.columns.items():
-            if kind == "timestamp" and typed[name] is not None:
-                typed[name] = _store_time(typed[name])
+        if store_precision:
+            for name, kind in group.columns.items():
+                if kind == "timestamp" and typed[name] is not None:
+                    typed[name] = _store_time(typed[name])
         key = tuple(typed[field] for field in group.primary_key)
         if None in key or typed[group.event_time] is None:
             raise ValueError(f"missing key or event time in {group.name}")
@@ -853,7 +854,7 @@ def read_at_cutoff(store, group, *, start, end, cutoff):
         return checked_rows(group, rows)
 
 
-def capture_inputs(rows):
+def capture_inputs(rows, *, store_precision=True):
     return [
         Record(
             row["field"],
@@ -868,7 +869,7 @@ def capture_inputs(rows):
             row["capture_id"],
             row["issued_at"],
         )
-        for row in checked_rows(CAPTURES, rows)
+        for row in checked_rows(CAPTURES, rows, store_precision=store_precision)
     ]
 
 

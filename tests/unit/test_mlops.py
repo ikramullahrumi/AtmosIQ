@@ -5,6 +5,8 @@ import pytest
 from test_operational import HOUR_UTC, clock_after, fixture_fetch
 
 from atmosiq.dashboard_data import live_snapshot
+from atmosiq.dashboard_feed import verified_snapshot
+from atmosiq.feature_store import CAPTURES, checked_rows, raw_at_issue
 from atmosiq.ingestion import operational
 from atmosiq.ledger import Ledger
 from atmosiq.mlops import key, pipeline, publish
@@ -114,6 +116,30 @@ def test_verified_hour_duplicate_recovery_and_public_readback(tmp_path, collecto
     assert new["keys"] == 192
     assert Ledger(fresh / "ledger.sqlite").load_state(result["run_id"]) is not None
     assert store.features_published == 2
+
+
+def test_publication_preserves_the_capture_cutoff_below_store_precision(tmp_path, monkeypatch):
+    store, slot = Store(), HOUR_UTC
+    monkeypatch.setattr(operational, "fetch_hourly", fixture_fetch)
+
+    def collect(root, scheduled):
+        return operational.collect_hour(
+            root, scheduled=scheduled, clock=clock_after(scheduled + timedelta(microseconds=637649))
+        )
+
+    result = pipeline(
+        store, tmp_path, slot, now=slot + timedelta(minutes=2), collect=collect, fallback=UNITS
+    )
+    assert result["status"] == "completed" and result["keys"] == 192
+    assert timestamp(result["cutoff"]).microsecond == 637649
+    capture = tmp_path / "captures" / slot.strftime("%Y%m%dT%HZ") / "issue.json"
+    hosted_rows = checked_rows(CAPTURES, raw_at_issue(capture, include_horizons=True))
+    assert {row["issued_at"].microsecond for row in hosted_rows} == {638000}
+    handoff, marker, public = (
+        store.files[key(slot, name)] for name in ("handoff.json", "complete.json", "public.json")
+    )
+    assert verified_snapshot(slot, handoff, marker, public) == public
+    assert load(public)["issue"]["cutoff"] == result["cutoff"]
 
 
 def test_gap_between_verified_captures_is_not_backdated(tmp_path, collector):
