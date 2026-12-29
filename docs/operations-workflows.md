@@ -6,10 +6,9 @@ The manual **Lahore qualification smoke** workflow runs a protected, one-slot
 Feature Store smoke on `main`. It requires `confirmed=true`, the exact UTC hour of a verified
 capture, and approval from the required reviewer in `atmosiq-operations`.
 The environment allows the `main` branch and disables administrator bypass.
-The project owner is the reviewer for this single-owner pilot. The operational
-schedule, legacy collection workflow, training, registry, promotion and live
-wording are outside the release. The later operational design is described
-below for reference.
+The project owner is the reviewer for this single-owner pilot. The qualification
+workflow performs Feature Store verification only. Operational scheduling,
+legacy collection, training and promotion stay disabled.
 
 Set `ATMOSIQ_PIPELINE_DATASET` to `Resources/atmosiq-pilot` in
 `atmosiq-operations`. Use `HOPSWORKS_SMOKE_API_KEY` in that environment for
@@ -288,3 +287,23 @@ classes and structured service codes. They exclude provider text and credentials
 The earlier hosted `schema_validation / TypeError` remains unresolved. Local
 projection and a later absent-group inspection do not identify its original
 operand. A hosted write qualification requires separate authorization.
+
+## Protected research evidence qualification
+
+The manual research workflow accepts the approved main SHA and one fixed operation.
+It requires owner approval in `atmosiq-operations` and shares the operational
+concurrency group. A failed run requires separate review before another dispatch.
+
+The Registry steps use the project Model Registry credential. They accept only the
+pinned SARIMAX v1 research package and verify the recorded training dates, validation
+metrics and fixture inference. The registration is tagged research-only in its
+description and does not change routing or champion status. Recovery reads the one
+pinned isolated checkpoint with the restricted smoke credential and restores it in
+runner scratch. It verifies the expected degraded 192-key issue and four activities.
+
+Wording preparation retrieves the pinned capture with the restricted smoke credential,
+then builds and hashes the packet in the locked forecasting runtime. Only the wording
+step receives the Groq key. There are at most two calls, each with a five-second
+deadline and 256 completion tokens. The full prompt evidence stays in runner scratch.
+The public job log records the prompt SHA-256, accepted response indices, fact count,
+latency and status.
