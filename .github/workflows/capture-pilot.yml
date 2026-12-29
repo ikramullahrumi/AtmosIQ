@@ -1,0 +1,132 @@
+name: Bounded Lahore capture pilot
+
+on:
+  schedule:
+    - cron: '11 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atmosiq-hosted-lahore
+  cancel-in-progress: false
+
+env:
+  ATMOSIQ_CAPTURE_PILOT_ENABLED: ${{ vars.ATMOSIQ_CAPTURE_PILOT_ENABLED }}
+  ATMOSIQ_CAPTURE_PILOT_RELEASE: ${{ vars.ATMOSIQ_CAPTURE_PILOT_RELEASE }}
+  ATMOSIQ_CAPTURE_PILOT_BEGIN: ${{ vars.ATMOSIQ_CAPTURE_PILOT_BEGIN }}
+  ATMOSIQ_CAPTURE_PILOT_END: ${{ vars.ATMOSIQ_CAPTURE_PILOT_END }}
+  ATMOSIQ_CAPTURE_REVIEWED_START: ${{ vars.ATMOSIQ_CAPTURE_REVIEWED_START }}
+  CAPTURE_PILOT_CRON: ${{ github.event.schedule }}
+
+jobs:
+  admit:
+    if: >-
+      github.repository == 'ikramullahrumi/AtmosIQ' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'schedule' && github.run_attempt == 1 &&
+      vars.ATMOSIQ_CAPTURE_PILOT_ENABLED == 'true' && vars.ATMOSIQ_CAPTURE_PILOT_RELEASE != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      slot: ${{ steps.budget.outputs.slot }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ vars.ATMOSIQ_CAPTURE_PILOT_RELEASE }}
+          persist-credentials: false
+      - name: Verify the pinned execution and unchanged scheduler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ATMOSIQ_CAPTURE_PILOT_RELEASE"
+          workflow_path=.github/workflows/capture-pilot.yml
+          running_blob=$(gh api "repos/$GITHUB_REPOSITORY/contents/$workflow_path?ref=$GITHUB_SHA" --jq '.sha')
+          test "$(git hash-object "$workflow_path")" = "$running_blob"
+      - name: Admit the current hour and reserve runner budget
+        id: budget
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: src
+        run: python3 -m atmosiq.capture_pilot
+
+  capture:
+    needs: admit
+    if: needs.admit.outputs.slot != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment: atmosiq-capture-pilot
+    env:
+      CAPTURE_SLOT: ${{ needs.admit.outputs.slot }}
+      HOPSWORKS_HOST: eu-west.cloud.hopsworks.ai
+      HOPSWORKS_PROJECT: atmosiq_pilot
+      PIPELINE_DATASET: Resources/atmosiq-pilot
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ vars.ATMOSIQ_CAPTURE_PILOT_RELEASE }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Check the pinned release and install the store lock
+        run: |
+          set -euo pipefail
+          execution_sha=$(git rev-parse HEAD)
+          test "$execution_sha" = "$ATMOSIQ_CAPTURE_PILOT_RELEASE"
+          PYTHONPATH=src python -c 'import os; from datetime import UTC, datetime; from atmosiq.capture_pilot import check_slot; from atmosiq.time import timestamp; check_slot(os.environ, timestamp(os.environ["CAPTURE_SLOT"]), datetime.now(UTC))'
+          printf 'CAPTURE_PILOT_EXECUTION_SHA=%s\n' "$execution_sha" >> "$GITHUB_ENV"
+          printf 'CAPTURE_WORK=%s/atmosiq-capture\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          python -m venv .store
+          .store/bin/python -m pip install --require-hashes -r requirements/store-linux.txt
+          .store/bin/python -m pip install --no-deps --no-build-isolation -e .
+          .store/bin/python -m pip check
+      - name: Inspect the immutable slot
+        id: inspect
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_CAPTURE_API_KEY }}
+        run: |
+          set -euo pipefail
+          .store/bin/python -m atmosiq.pipeline_store --dataset "$PIPELINE_DATASET" \
+            --owner-confirmed capture inspect "$CAPTURE_SLOT" "$CAPTURE_WORK" \
+            --first-slot "$ATMOSIQ_CAPTURE_PILOT_BEGIN" --scheduled-pilot
+          storage=$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["storage"])' "$CAPTURE_WORK/inspect.json")
+          case "$storage" in
+            absent|verified_reuse) printf 'storage=%s\n' "$storage" >> "$GITHUB_OUTPUT" ;;
+            *) exit 1 ;;
+          esac
+      - name: Collect and validate current-hour provider evidence
+        if: steps.inspect.outputs.storage == 'absent'
+        run: |
+          set -euo pipefail
+          python -m venv .forecast
+          .forecast/bin/python -m pip install --require-hashes -r requirements/forecast-linux.txt
+          .forecast/bin/python -m pip install --no-deps --no-build-isolation -e .
+          .forecast/bin/python -m pip check
+          .forecast/bin/python -m atmosiq.pipeline_store --dataset "$PIPELINE_DATASET" \
+            --owner-confirmed capture collect "$CAPTURE_SLOT" "$CAPTURE_WORK" \
+            --first-slot "$ATMOSIQ_CAPTURE_PILOT_BEGIN" --scheduled-pilot
+      - name: Write once and verify fresh readback
+        if: steps.inspect.outputs.storage == 'absent'
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_CAPTURE_API_KEY }}
+        run: |
+          set -euo pipefail
+          .store/bin/python -m atmosiq.pipeline_store --dataset "$PIPELINE_DATASET" \
+            --owner-confirmed capture store "$CAPTURE_SLOT" "$CAPTURE_WORK" \
+            --first-slot "$ATMOSIQ_CAPTURE_PILOT_BEGIN" --scheduled-pilot
+      - name: Summarize acquisition and storage health
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -z "${CAPTURE_WORK:-}" ]]; then exit 0; fi
+          for phase in inspect collect store; do
+            receipt="$CAPTURE_WORK/$phase.json"
+            if [[ -f "$receipt" ]]; then
+              { printf '\n### %s\n\n```json\n' "$phase"; cat "$receipt"; printf '```\n'; } \
+                >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done

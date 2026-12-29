@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 
+from atmosiq import capture_pilot
 from atmosiq.feature_store import (
     StoreValidationFailure,
     _store_stage,
@@ -70,10 +71,10 @@ def _dataset_metadata(client, path):
         return value
 
 
-def _download(client, path, metadata):
+def _download(client, path, metadata, *, limit=BUNDLE_LIMIT):
     with _store_stage("capture_download"):
         size = int(metadata["attributes"]["size"])
-        if not 0 < size <= BUNDLE_LIMIT:
+        if not 0 < size <= limit:
             raise ValueError("remote capture exceeds the bundle budget or is empty")
         # Use the pinned SDK's authenticated download endpoint with a bounded stream.
         route = ["project", client._project_id, "dataset", "download", "with_auth", path]
@@ -100,9 +101,9 @@ def _connect():
         return project.get_dataset_api(), client._get_instance()
 
 
-def _bundle_evidence(data, slot, *, expected=None):
+def _bundle_evidence(data, slot, *, expected=None, limit=BUNDLE_LIMIT):
     with _store_stage("capture_integrity"):
-        if not 0 < len(data) <= BUNDLE_LIMIT:
+        if not 0 < len(data) <= limit:
             raise ValueError("capture exceeds the bundle budget or is empty")
         digest = sha256(data).hexdigest()
         if expected is not None and digest != expected:
@@ -155,11 +156,11 @@ def _receipt(work, phase, slot, **expected):
     return value
 
 
-def _inspect(remote, slot, expected, result, clock):
+def _inspect(remote, slot, expected, result, clock, *, limit):
     _, client = _connect()
     metadata = _dataset_metadata(client, remote)
     if metadata is not None:
-        data = _download(client, remote, metadata)
+        data = _download(client, remote, metadata, limit=limit)
         result["readback_bytes"] = len(data)
         result.update(_bundle_evidence(data, slot, expected=expected))
         result.update(acquisition="reused", validation="verified", storage="verified_reuse")
@@ -174,7 +175,7 @@ def _inspect(remote, slot, expected, result, clock):
     result["storage"] = "absent"
 
 
-def _collect(work, slot, result, clock):
+def _collect(work, slot, result, clock, *, limit):
     with _store_stage("capture_admission"):
         _receipt(work, "inspect", slot, storage="absent")
     with _store_stage("capture_collection"), TemporaryDirectory(dir=work) as scratch:
@@ -211,13 +212,13 @@ def _collect(work, slot, result, clock):
         if issue["issue_hour_utc"] != result["slot"]:
             raise ValueError("collector returned an unexpected issue hour")
         data = canonical(capture_bundle(root / key(slot, "issue.json")))
-        result.update(_bundle_evidence(data, slot))
+        result.update(_bundle_evidence(data, slot, limit=limit))
         with (work / "capture.json").open("xb") as file:
             file.write(data)
         result["validation"] = "verified"
 
 
-def _store(work, remote, slot, result):
+def _store(work, remote, slot, result, *, limit, check_write):
     with _store_stage("capture_admission"):
         _receipt(work, "inspect", slot, storage="absent")
         collected = _receipt(work, "collect", slot, acquisition="complete", validation="verified")
@@ -227,12 +228,14 @@ def _store(work, remote, slot, result):
     file = work / "capture.json"
     with _store_stage("capture_integrity"):
         with file.open("rb") as stream:
-            evidence = _bundle_evidence(stream.read(BUNDLE_LIMIT + 1), slot, expected=expected)
+            evidence = _bundle_evidence(
+                stream.read(limit + 1), slot, expected=expected, limit=limit
+            )
         result.update(evidence, acquisition="complete", validation="verified")
     api, client = _connect()
     metadata = _dataset_metadata(client, remote)
     if metadata is not None:
-        data = _download(client, remote, metadata)
+        data = _download(client, remote, metadata, limit=limit)
         result["readback_bytes"] = len(data)
         _bundle_evidence(data, slot, expected=expected)
         result["storage"] = "verified_reuse"
@@ -241,7 +244,9 @@ def _store(work, remote, slot, result):
     with _store_stage("capture_upload"):
         for folder in (PILOT_DATASET, parent):
             if _dataset_metadata(client, folder) is None:
+                check_write()
                 api.mkdir(folder)
+        check_write()
         result["upload_attempted"] = True
         api.upload(
             str(file.resolve()), parent, overwrite=False, simultaneous_chunks=1, max_chunk_retries=0
@@ -251,7 +256,7 @@ def _store(work, remote, slot, result):
         metadata = _dataset_metadata(reader, remote)
         if metadata is None:
             raise LookupError("uploaded capture is absent")
-        data = _download(reader, remote, metadata)
+        data = _download(reader, remote, metadata, limit=limit)
         result["readback_bytes"] = len(data)
         _bundle_evidence(data, slot, expected=expected)
     result["storage"] = "verified_upload"
@@ -271,6 +276,13 @@ def capture(args, *, clock=lambda: datetime.now(UTC)):
     run = os.getenv("GITHUB_RUN_ID", "")
     if run.isascii() and run.isdecimal():
         info["run_id"] = run
+    scheduled = getattr(args, "scheduled_pilot", False)
+    limit = capture_pilot.BUNDLE_LIMIT if scheduled else BUNDLE_LIMIT
+
+    def check_write():
+        if scheduled:
+            capture_pilot.check_slot(os.environ, slot, clock())
+
     work.mkdir(parents=True, exist_ok=True)
     try:
         with _store_stage("capture_scope"):
@@ -279,7 +291,7 @@ def capture(args, *, clock=lambda: datetime.now(UTC)):
                 or os.getenv("HOPSWORKS_PROJECT") != PILOT_PROJECT
                 or os.getenv("HOPSWORKS_HOST") != PILOT_HOST
                 or first <= VERIFIED_CAPTURE_SLOT
-                or slot not in (first, first + HOUR)
+                or (not scheduled and slot not in (first, first + HOUR))
                 or slot > utc_hour(clock())
                 or (
                     args.expected_sha256 is not None
@@ -290,13 +302,23 @@ def capture(args, *, clock=lambda: datetime.now(UTC)):
                 )
             ):
                 raise ValueError("approved pilot target, slot and digest required")
+            if scheduled:
+                check_write()
+                execution_sha = os.getenv("CAPTURE_PILOT_EXECUTION_SHA")
+                if (
+                    first != capture_pilot.window(os.environ)[0]
+                    or args.expected_sha256 is not None
+                    or execution_sha != os.getenv("ATMOSIQ_CAPTURE_PILOT_RELEASE")
+                ):
+                    raise ValueError("scheduled collection requires the admitted pilot release")
+                info["execution_sha"] = execution_sha
         remote = f"{args.dataset}/{key(slot, 'capture.json')}"
         if phase == "inspect":
-            _inspect(remote, slot, args.expected_sha256, info, clock)
+            _inspect(remote, slot, args.expected_sha256, info, clock, limit=limit)
         elif phase == "collect":
-            _collect(work, slot, info, clock)
+            _collect(work, slot, info, clock, limit=limit)
         else:
-            _store(work, remote, slot, info)
+            _store(work, remote, slot, info, limit=limit, check_write=check_write)
     except Exception as error:
         info["failure"] = exception_context(error)
         raise

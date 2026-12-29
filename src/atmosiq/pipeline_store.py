@@ -436,6 +436,7 @@ def main(argv=None):
     capture.add_argument("work", type=Path)
     capture.add_argument("--first-slot", type=capture_slot, required=True)
     capture.add_argument("--expected-sha256")
+    capture.add_argument("--scheduled-pilot", action="store_true")
     for command in ("features", "issue", "issue-marker", "smoke"):
         subcommands.add_parser(command).add_argument("path", type=Path)
     args = parser.parse_args(argv)

@@ -307,3 +307,46 @@ step receives the Groq key. There are at most two calls, each with a five-second
 deadline and 256 completion tokens. The full prompt evidence stays in runner scratch.
 The public job log records the prompt SHA-256, accepted response indices, fact count,
 latency and status.
+## Bounded unattended capture pilot
+
+`capture-pilot.yml` is a capture-only scheduler. The repository enable switch
+defaults to off. Once separately activated, it uses the `atmosiq-capture-pilot`
+environment with main-only deployment and the restricted
+`HOPSWORKS_CAPTURE_API_KEY`. Configure this environment without per-hour review.
+The existing `atmosiq-operations` reviewer policy applies to the other workflows.
+
+Set repository variables `ATMOSIQ_CAPTURE_PILOT_BEGIN` and
+`ATMOSIQ_CAPTURE_PILOT_END` to canonical UTC hours (`YYYY-MM-DDTHH:00:00Z`),
+with an exclusive end no more than 168 hours after start. Set
+`ATMOSIQ_CAPTURE_PILOT_RELEASE` to the reviewed commit SHA and enable
+`ATMOSIQ_CAPTURE_PILOT_ENABLED=true` only after activation approval. The checkout
+is pinned to that commit. Admission verifies the actual default-branch scheduler
+matches the reviewed workflow, so an unrelated default-branch merge can proceed
+without automatically changing the capture worker. Set
+`ATMOSIQ_CAPTURE_REVIEWED_START` to this pilot's exact start after the 48-hour
+evidence review. The pilot pauses acquisitions at 48 hours until then.
+
+The UTC `:11` trigger admits jobs GitHub created between minutes 11 and 25
+of that same hour. A job that reaches a different hour or the last five minutes
+cannot collect or write. Serial execution and the immutable path prevent
+duplicate writes. The runner reads a bounded GitHub Actions history before
+accessing capture credentials. Prior failed, cancelled or timed-out runs stop
+subsequent acquisitions in the same pilot window. A missing or inconsistent
+history also stops admission. GitHub can drop or delay scheduled triggers.
+Record absent hours as gaps and preserve their actual availability status.
+
+Each capture is limited to 128 KiB, one immutable upload and one fresh SHA-256
+readback. An existing verified object is read without an upload or provider
+request. The maximum for 168 slots is 21 MiB retained, 42 MiB of bundle transfer
+and 1,008 provider requests including bounded transient retries. Service overhead
+is additional. The admission and capture jobs together allow ten minutes per
+slot. Admission reserves the full ten minutes against the 420-minute total,
+using prior elapsed workflow time as the conservative accounting measure.
+
+At 48 hours review verified slot coverage, bundle and runner usage, any provider
+or store error, and source completeness. Clear `ATMOSIQ_CAPTURE_PILOT_ENABLED`
+or disable the workflow to stop new attempts. Cancel any in-flight job if an
+immediate stop is needed. After expiry, the lightweight admission check exits
+without reaching the capture job. Preserve the stored evidence during rollback.
+Training, model registration, forecast publication and GenAI are outside this
+workflow's credential and execution scope.
