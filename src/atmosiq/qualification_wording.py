@@ -3,13 +3,16 @@
 import argparse
 import json
 import os
+import re
 import signal
+from contextlib import contextmanager
 from hashlib import sha256
 from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from atmosiq.alerts import RULES, assess
@@ -38,8 +41,13 @@ from atmosiq.time import timestamp
 
 MODEL = "openai/gpt-oss-20b"
 ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+MODEL_METADATA_ENDPOINT = "https://api.groq.com/openai/v1/models/"
 TIMEOUT = 5
 MAX_RESPONSE = 16_384
+MAX_ERROR = 4_096
+MODEL_ACCESS_CODES = frozenset(
+    {"model_permission_blocked_org", "model_permission_blocked_project", "model_terms_required"}
+)
 FIXTURE_SHA256 = "8cab50835b39649d304f3d67ed37ee527e11d0bd3b146fc21bfeec64b1cbe76a"
 
 
@@ -48,8 +56,85 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+class GroqRequestRejected(Exception):
+    def __init__(self, diagnostics):
+        super().__init__("Groq rejected the request")
+        self.diagnostics = diagnostics
+
+
 def _deadline(signum, frame):
     raise TimeoutError("structured wording request exceeded its deadline")
+
+
+@contextmanager
+def request_deadline():
+    previous_handler = signal.signal(signal.SIGALRM, _deadline)
+    signal.setitimer(signal.ITIMER_REAL, TIMEOUT)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+
+def _request_id(headers):
+    for name in ("x-request-id", "x-groq-request-id"):
+        value = headers.get(name, "")
+        if re.fullmatch(
+            r"req_[a-zA-Z0-9]{16,64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", value
+        ):
+            return value
+    return None
+
+
+def safe_api_error(error):
+    headers = error.headers or {}
+    content_type = headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    result = {
+        "http_status": error.code,
+        "service_code": None,
+        "body_kind": "other",
+        "request_id": _request_id(headers),
+    }
+    if content_type == "text/html":
+        result["body_kind"] = "html"
+    if content_type != "application/json":
+        return result
+    result["body_kind"] = "json"
+    try:
+        data = error.read(MAX_ERROR + 1)
+        if len(data) <= MAX_ERROR:
+            code = json.loads(data)["error"]["code"]
+            if isinstance(code, str) and code in MODEL_ACCESS_CODES:
+                result["service_code"] = code
+    except (OSError, ValueError, KeyError, TypeError, HTTPException):
+        pass
+    return result
+
+
+def verify_groq_model_access(key):
+    request = Request(
+        MODEL_METADATA_ENDPOINT + quote(MODEL, safe=""),
+        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+        method="GET",
+    )
+    with request_deadline():
+        try:
+            with build_opener(NoRedirect()).open(request, timeout=TIMEOUT) as response:
+                data = response.read(MAX_RESPONSE + 1)
+                status = response.status
+                request_id = _request_id(getattr(response, "headers", {}))
+        except HTTPError as error:
+            with error:
+                return {"model": MODEL, "status": "model_access_rejected", **safe_api_error(error)}
+    if status != 200 or len(data) > MAX_RESPONSE or json.loads(data)["id"] != MODEL:
+        raise ValueError("unexpected Groq model metadata")
+    return {
+        "model": MODEL,
+        "status": "model_access_verified",
+        "http_status": status,
+        "request_id": request_id,
+    }
 
 
 def transport(prompt, key):
@@ -65,14 +150,13 @@ def transport(prompt, key):
         data=json.dumps(payload).encode(),
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
     )
-    previous_handler = signal.signal(signal.SIGALRM, _deadline)
-    signal.setitimer(signal.ITIMER_REAL, TIMEOUT)
-    try:
-        with build_opener(NoRedirect()).open(request, timeout=TIMEOUT) as response:
-            data = response.read(MAX_RESPONSE + 1)
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous_handler)
+    with request_deadline():
+        try:
+            with build_opener(NoRedirect()).open(request, timeout=TIMEOUT) as response:
+                data = response.read(MAX_RESPONSE + 1)
+        except HTTPError as error:
+            with error:
+                raise GroqRequestRejected(safe_api_error(error)) from None
     if len(data) > MAX_RESPONSE:
         raise ValueError("response exceeded the bound")
     return json.loads(json.loads(data)["choices"][0]["message"]["content"])
@@ -92,7 +176,13 @@ def evaluate(fixture, send):
             }
         )
         start = monotonic()
-        failure, status_code = None, None
+        failure = None
+        diagnostics = {
+            "http_status": None,
+            "service_code": None,
+            "body_kind": None,
+            "request_id": None,
+        }
         try:
             reply = send(prompt)
             if (
@@ -110,9 +200,9 @@ def evaluate(fixture, send):
                     or sorted(indices) != default["fact_order"]
                 ):
                     raise ValueError("the report must retain each fact exactly once")
-        except HTTPError as error:
-            status_code, failure = error.code, "provider_http_failure"
-            error.close()
+        except GroqRequestRejected as error:
+            diagnostics = error.diagnostics
+            failure = "provider_http_failure"
         except (OSError, URLError, HTTPException):
             failure = "request_failed"
         except (ValueError, KeyError, TypeError, IndexError):
@@ -128,7 +218,7 @@ def evaluate(fixture, send):
                 "assessment": prompt.get("subject") if phase == "alert" else None,
                 "latency_ms": round((monotonic() - start) * 1000),
                 "status": failure or "accepted",
-                "http_status": status_code,
+                **diagnostics,
             }
         )
         if failure:
@@ -237,13 +327,22 @@ def capture_fixture(marker):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("fetch", "prepare", "send", "offline"))
-    parser.add_argument("fixture", type=Path)
+    parser.add_argument("operation", choices=("fetch", "prepare", "send", "offline", "access"))
+    parser.add_argument("fixture", type=Path, nargs="?")
     parser.add_argument("evidence", type=Path, nargs="?")
     args = parser.parse_args()
     try:
         if args.operation != "offline":
             admit()
+        if args.operation == "access":
+            groq_key = os.getenv("GROQ_API_KEY")
+            if not groq_key or os.getenv("GROQ_MODEL") != MODEL:
+                raise ValueError("expected the exact protected Groq key and model configuration")
+            result = verify_groq_model_access(groq_key)
+            print(json.dumps(result, sort_keys=True))
+            return int(result["status"] != "model_access_verified")
+        if args.fixture is None:
+            raise ValueError("an exact wording fixture path is required")
         slot = timestamp(READBACK_SLOT)
         if args.operation == "fetch":
             path = f"{READBACK_DATASET}/{key(slot, 'capture.json')}"
@@ -285,6 +384,9 @@ def main():
                         "phase",
                         "status",
                         "http_status",
+                        "service_code",
+                        "body_kind",
+                        "request_id",
                         "latency_ms",
                         "accepted_response",
                     )

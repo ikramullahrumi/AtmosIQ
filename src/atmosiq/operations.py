@@ -6,6 +6,7 @@ import sys
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from atmosiq.domain import CITY
 from atmosiq.feature_store import (
@@ -63,6 +64,54 @@ def load_predictors(args, manifest):
         return {}
     packages = read_packages(args.packages, args.comparison, allow_missing=True)
     return predictors(packages, manifest)
+
+
+def probe_forecast_agent(family, path):
+    """Use a synthetic input and scratch ledger to exercise the verified research package."""
+    from atmosiq.agents import Agents
+    from atmosiq.features import Record
+    from atmosiq.forecast import SPEED
+    from atmosiq.ingestion.providers.historical_sources import WEATHER
+
+    if family != "sarimax":
+        raise ValueError("the synthetic Forecast Agent fixture is defined for SARIMAX")
+    model = json.loads((path / "model.json").read_bytes())
+    origin = timestamp(model["config"]["state_replay_start_utc"])
+    manifest = routing()
+    issue = Issue(CITY, origin, origin, manifest.version)
+    records = [
+        Record(
+            SPEED,
+            4.0,
+            origin,
+            WEATHER.name,
+            WEATHER.record_type,
+            origin,
+            origin,
+            evidence="acquisition",
+            evidence_ref="synthetic:registry-wind-speed",
+        )
+    ]
+    models = predictors({family: path}, manifest)
+    with TemporaryDirectory(prefix="atmosiq-registry-agent-") as scratch:
+        ledger = Ledger(Path(scratch) / "ledger.sqlite")
+        state = AgentState("registry:sarimax:fixture", issue)
+        _, summary = Agents(ledger).forecast(
+            state, True, lambda: forecast(issue, manifest, records, models), origin
+        )
+        _, rows = ledger.read(issue)
+    wind = {
+        row["horizon"]: row["value"]
+        for row in rows
+        if row["output"] == SPEED and row["model"] == family and row["status"] == "ok"
+    }
+    if sorted(wind) != list(range(1, 25)) or summary["sources"].get("trained_model") != 24:
+        raise ValueError("Forecast Agent did not produce the 24 research fixture horizons")
+    return {
+        "mode": "research_fixture",
+        "output": SPEED,
+        "values": [wind[horizon] for horizon in range(1, 25)],
+    }
 
 
 def run_issue(args):
@@ -193,6 +242,7 @@ def main(argv=None):
     probe = commands.add_parser("probe", help=argparse.SUPPRESS)
     probe.add_argument("--family", choices=PINS, required=True)
     probe.add_argument("--path", type=Path, required=True)
+    probe.add_argument("--agent-fixture", action="store_true")
     args = parser.parse_args(argv)
     try:
         if (
@@ -259,6 +309,11 @@ def main(argv=None):
             reference = frozen_comparison(args.comparison)["generations"][args.family]
             verify_package(args.path, reference)
             result = fixture_predictions(args.family, args.path)
+            if args.agent_fixture:
+                result = {
+                    "qualified_fixture": result,
+                    "forecast_agent": probe_forecast_agent(args.family, args.path),
+                }
         print(json.dumps(result, indent=2))
     except (OSError, ValueError, RuntimeError, KeyError) as error:
         print(f"AtmosIQ operations failed: {error}", file=sys.stderr)

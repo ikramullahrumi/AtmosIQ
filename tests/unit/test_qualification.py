@@ -1,10 +1,17 @@
+import json
+from contextlib import nullcontext
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.error import HTTPError
+from urllib.parse import quote
 
 import pytest
 
 from atmosiq import qualification as checks
+from atmosiq import qualification_wording as wording
+from atmosiq.feature_store import StoreFailure
 from atmosiq.qualification_wording import evaluate
 
 
@@ -40,7 +47,7 @@ def test_exact_artifact_size_is_checked_before_download(monkeypatch):
     monkeypatch.setattr(checks, "_dataset_metadata", lambda *_: {"attributes": {"size": 999}})
     transfer = Mock()
     monkeypatch.setattr(checks, "_download", transfer)
-    with pytest.raises(ValueError, match="different size"):
+    with pytest.raises(StoreFailure, match="stage=artifact_metadata"):
         checks.pinned_download(object(), "Resources/pinned", 10, "fixture")
     transfer.assert_not_called()
 
@@ -69,8 +76,8 @@ def test_registry_readback_does_not_create_an_absent_version(monkeypatch, tmp_pa
     monkeypatch.setattr(checks, "quiet_sdk_output", lambda **_: nullcontext())
     monkeypatch.setattr(checks, "_connect", lambda: (object(), object()))
     monkeypatch.setattr(checks, "registry_settings", lambda _: {})
-    monkeypatch.setattr(checks, "probe_with_python", lambda *_: {})
-    with pytest.raises(ValueError, match="is absent"):
+    monkeypatch.setattr(checks, "probe_with_python", lambda *_, **__: {})
+    with pytest.raises(StoreFailure, match="stage=registry_version_lookup"):
         checks.registry_action(
             tmp_path,
             tmp_path,
@@ -82,6 +89,63 @@ def test_registry_readback_does_not_create_an_absent_version(monkeypatch, tmp_pa
         )
     registry.get_model.assert_called_once_with(checks.NAME, version=1)
     registry.python.create_model.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("attribute", "unexpected", "stage"),
+    [
+        ("project_name", "sentinel-private-project", "registry_model_identity"),
+        ("description", "sentinel-private-description", "registry_description"),
+        ("training_metrics", {"sentinel-private-metric": 1.0}, "registry_validation_metrics"),
+        ("model_files_path", "sentinel-private-path", "registry_files_path"),
+    ],
+)
+def test_registry_readback_distinguishes_metadata_rejections(attribute, unexpected, stage):
+    settings = {"description": "Approved research description", "metrics": {"wind_rmse": 3.25}}
+    model = SimpleNamespace(
+        name=checks.NAME,
+        version=1,
+        project_name=checks.PILOT_PROJECT,
+        description=settings["description"],
+        training_metrics=settings["metrics"],
+        model_files_path=f"/Projects/{checks.PILOT_PROJECT}/{checks.MODEL_PATH}",
+    )
+    checks.verify_registry_metadata(model, settings)
+    setattr(model, attribute, unexpected)
+    with pytest.raises(StoreFailure, match=f"stage={stage} exception=ValueError") as failure:
+        checks.verify_registry_metadata(model, settings)
+    assert "sentinel-private" not in str(failure.value)
+
+
+def test_registry_metadata_accepts_sdk_decoded_metric_names_with_exact_scores():
+    humps = pytest.importorskip("humps")
+    metrics = {
+        "wind_speed_10m_aggregate_primary": 3.242363958528604,
+        "wind_speed_10m_plus24_primary": 3.4806767604238313,
+    }
+    settings = {"description": "Approved research description", "metrics": metrics}
+    model = SimpleNamespace(
+        name=checks.NAME,
+        version=1,
+        project_name=checks.PILOT_PROJECT,
+        description=settings["description"],
+        training_metrics=humps.decamelize(metrics),
+        model_files_path=f"/Projects/{checks.PILOT_PROJECT}/{checks.MODEL_PATH}",
+    )
+    assert model.training_metrics != metrics
+    verified = checks.sdk_registry_settings(settings)
+    checks.verify_registry_metadata(model, verified)
+    key = next(iter(model.training_metrics))
+    model.training_metrics[key] += 0.01
+    with pytest.raises(StoreFailure, match="stage=registry_validation_metrics"):
+        checks.verify_registry_metadata(model, verified)
+
+
+def test_artifact_checksum_mismatch_has_its_own_stage(monkeypatch):
+    monkeypatch.setattr(checks, "_dataset_metadata", lambda *_: {"attributes": {"size": 4}})
+    monkeypatch.setattr(checks, "_download", lambda *_: b"data")
+    with pytest.raises(StoreFailure, match="stage=registry_artifact_checksum exception=ValueError"):
+        checks.pinned_download(object(), "Models/pinned", 4, "0" * 64, stage="registry_artifact")
 
 
 def test_wording_failure_leaves_hazard_intact_and_does_not_retry():
@@ -99,3 +163,104 @@ def test_wording_failure_leaves_hazard_intact_and_does_not_retry():
     assert receipt["assessment"] == {"severity_already_assessed": 3}
     assert receipt["accepted_response"] is None
     assert "private transport detail" not in repr(receipt)
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body", "expected"),
+    [
+        (
+            "application/json; charset=utf-8",
+            {"error": {"code": "model_permission_blocked_project", "message": "private detail"}},
+            ("json", "model_permission_blocked_project"),
+        ),
+        (
+            "application/json",
+            {"error": {"code": "model_terms_required", "message": "private detail"}},
+            ("json", "model_terms_required"),
+        ),
+        ("application/json", {"error": {"code": "private detail"}}, ("json", None)),
+        ("text/html", {"error": {"code": "private detail"}}, ("html", None)),
+    ],
+)
+def test_groq_http_error_exposes_only_allowlisted_diagnostics(content_type, body, expected):
+    with HTTPError(
+        wording.MODEL_METADATA_ENDPOINT,
+        403,
+        "private detail",
+        {"Content-Type": content_type, "x-request-id": "req_01htzpsmfmew5b4rbmbjy2kv74"},
+        BytesIO(json.dumps(body).encode()),
+    ) as failure:
+        result = wording.safe_api_error(failure)
+    assert result == {
+        "http_status": 403,
+        "body_kind": expected[0],
+        "service_code": expected[1],
+        "request_id": "req_01htzpsmfmew5b4rbmbjy2kv74",
+    }
+    assert "private detail" not in repr(result)
+
+
+def test_groq_access_uses_one_read_only_request_to_the_pinned_model(monkeypatch):
+    response = BytesIO(json.dumps({"id": wording.MODEL, "extra": "unreported"}).encode())
+    response.status = 200
+    response.headers = {"x-request-id": "gsk_fixture_credential"}
+    requests = Mock(return_value=response)
+    monkeypatch.setattr(wording, "request_deadline", nullcontext)
+    monkeypatch.setattr(wording, "build_opener", lambda _: SimpleNamespace(open=requests))
+    assert wording.verify_groq_model_access("fixture-credential") == {
+        "model": wording.MODEL,
+        "status": "model_access_verified",
+        "http_status": 200,
+        "request_id": None,
+    }
+    requests.assert_called_once()
+    (request,) = requests.call_args.args
+    assert request.get_method() == "GET"
+    assert request.full_url == wording.MODEL_METADATA_ENDPOINT + quote(wording.MODEL, safe="")
+    assert request.data is None
+    assert requests.call_args.kwargs["timeout"] == 5
+
+
+def test_wording_fetch_still_reads_only_the_pinned_capture(monkeypatch, tmp_path):
+    destination = tmp_path / "capture.json"
+    store = object()
+    download = Mock(return_value=b"verified capture bytes")
+    monkeypatch.setattr("sys.argv", ["wording", "fetch", str(destination)])
+    monkeypatch.setattr(wording, "admit", Mock())
+    monkeypatch.setattr(wording, "_connect", lambda: (object(), store))
+    monkeypatch.setattr(wording, "pinned_download", download)
+    monkeypatch.setattr(wording, "quiet_sdk_output", lambda **_: nullcontext())
+    assert wording.main() == 0
+    download.assert_called_once_with(
+        store,
+        f"{wording.READBACK_DATASET}/20261223T03Z/capture.json",
+        wording.CAPTURE_SIZE,
+        wording.CAPTURE_SHA256,
+    )
+    assert destination.read_bytes() == b"verified capture bytes"
+
+
+def test_wording_completion_records_sanitized_terms_error_and_uses_fallback(monkeypatch):
+    body = {"error": {"code": "model_terms_required", "message": "private detail"}}
+    failure = HTTPError(
+        wording.ENDPOINT,
+        403,
+        "private detail",
+        {"Content-Type": "application/json"},
+        BytesIO(json.dumps(body).encode()),
+    )
+    requests = Mock(side_effect=failure)
+    monkeypatch.setattr(wording, "request_deadline", nullcontext)
+    monkeypatch.setattr(wording, "build_opener", lambda _: SimpleNamespace(open=requests))
+    fixture = {"proposed_protected_prompts": {"alert": {"headlines": ["Advisory"]}}}
+
+    [receipt] = evaluate(fixture, lambda prompt: wording.transport(prompt, "fixture-credential"))
+
+    requests.assert_called_once()
+    assert receipt["http_status"] == 403
+    assert receipt["service_code"] == "model_terms_required"
+    assert receipt["body_kind"] == "json"
+    assert receipt["status"] == "provider_http_failure"
+    assert receipt["headline"] == "Advisory"
+    assert receipt["accepted_response"] is None
+    assert "private detail" not in repr(receipt)

@@ -5,13 +5,14 @@ import json
 import os
 import sqlite3
 from contextlib import closing
+from functools import partial
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from atmosiq.feature_store import exception_context, quiet_sdk_output
+from atmosiq.feature_store import StoreFailure, _store_stage, exception_context, quiet_sdk_output
 from atmosiq.forecast import time_key
 from atmosiq.ledger import Ledger, issue_from_row, issue_health
 from atmosiq.ledger_checkpoint import restore_ledger
@@ -42,13 +43,16 @@ MODEL_DESCRIPTION = (
 )
 
 
-def pinned_download(client, path, size, digest):
-    details = _dataset_metadata(client, path)
-    if details is None or int(details["attributes"]["size"]) != size:
-        raise ValueError("pinned object is missing or has a different size")
-    data = _download(client, path, details)
-    if sha256(data).hexdigest() != digest:
-        raise ValueError("pinned object checksum mismatch")
+def pinned_download(client, path, size, digest, *, stage="artifact"):
+    with _store_stage(f"{stage}_metadata"):
+        details = _dataset_metadata(client, path)
+        if details is None or int(details["attributes"]["size"]) != size:
+            raise ValueError("pinned object is missing or has a different size")
+    with _store_stage(f"{stage}_download"):
+        data = _download(client, path, details)
+    with _store_stage(f"{stage}_checksum"):
+        if sha256(data).hexdigest() != digest:
+            raise ValueError("pinned object checksum mismatch")
     return data
 
 
@@ -141,24 +145,55 @@ def registry_settings(manifest):
     return {"description": description, "metrics": metrics}
 
 
+def verify_registry_metadata(model, settings):
+    with _store_stage("registry_model_identity"):
+        if (model.name, model.version, model.project_name) != (NAME, 1, PILOT_PROJECT):
+            raise ValueError("existing Registry model identity differs")
+    with _store_stage("registry_description"):
+        if model.description != settings["description"]:
+            raise ValueError("existing Registry model description differs")
+    with _store_stage("registry_validation_metrics"):
+        if model.training_metrics != settings["metrics"]:
+            raise ValueError("existing Registry validation metrics differ")
+    with _store_stage("registry_files_path"):
+        if model.model_files_path != f"/Projects/{PILOT_PROJECT}/{MODEL_PATH}":
+            raise ValueError("Registry returned an unexpected model artifact location")
+
+
+def sdk_registry_settings(settings):
+    from humps import decamelize
+
+    # Model.from_response_json applies this conversion to nested metric names.
+    # Compare the SDK's representation without loosening the exact value checks.
+    with _store_stage("registry_validation_metrics"):
+        metrics = decamelize(settings["metrics"])
+        if len(metrics) != len(settings["metrics"]):
+            raise ValueError("Registry metric names collide after SDK decoding")
+        return {**settings, "metrics": metrics}
+
+
 def registry_action(root, package, comparison, binding, manifest, forecast_python, *, register):
     settings = registry_settings(manifest)
-    local = probe_with_python(forecast_python, FAMILY, package, comparison)
+    probe = partial(probe_with_python, agent_fixture=not register)
+    with _store_stage("registry_local_fixture"):
+        local = probe(forecast_python, FAMILY, package, comparison)
     with quiet_sdk_output(close_connection=True):
         _, client = _connect()
         # DatasetApi and the Registry use the exact same authenticated SDK session.
         import hopsworks
 
-        registry = hopsworks.get_current_project().get_model_registry()
-        model = registry.get_model(NAME, version=1)
-        if model is None:
-            if not register:
+        with _store_stage("registry_version_lookup"):
+            registry = hopsworks.get_current_project().get_model_registry()
+            model = registry.get_model(NAME, version=1)
+            if model is None and not register:
                 raise ValueError("approved model version is absent")
-            registry.python.create_model(NAME, version=1, **settings).save(
-                str(package),
-                await_registration=120,
-                upload_configuration={"simultaneous_uploads": 1, "max_chunk_retries": 0},
-            )
+        if model is None:
+            with _store_stage("registry_registration"):
+                registry.python.create_model(NAME, version=1, **settings).save(
+                    str(package),
+                    await_registration=120,
+                    upload_configuration={"simultaneous_uploads": 1, "max_chunk_retries": 0},
+                )
             return {
                 "name": NAME,
                 "version": 1,
@@ -169,34 +204,26 @@ def registry_action(root, package, comparison, binding, manifest, forecast_pytho
                 "current_champion": False,
                 "independent_readback": "pending",
             }
-        metadata = (model.name, model.version, model.project_name, model.description)
-        if (
-            metadata
-            != (
-                NAME,
-                1,
-                PILOT_PROJECT,
-                settings["description"],
-            )
-            or model.training_metrics != settings["metrics"]
-        ):
-            raise ValueError("existing Registry metadata differs from the approved model")
-        # Bound artifact transfer to the exact files in the verified local package.
-        if model.model_files_path != f"/Projects/{PILOT_PROJECT}/{MODEL_PATH}":
-            raise ValueError("Registry returned an unexpected model artifact location")
+        verify_registry_metadata(model, sdk_registry_settings(settings))
         downloaded = root / "readback"
         downloaded.mkdir()
         for source in package.iterdir():
             content = source.read_bytes()
             (downloaded / source.name).write_bytes(
                 pinned_download(
-                    client, f"{MODEL_PATH}/{source.name}", len(content), sha256(content).hexdigest()
+                    client,
+                    f"{MODEL_PATH}/{source.name}",
+                    len(content),
+                    sha256(content).hexdigest(),
+                    stage="registry_artifact",
                 )
             )
-    if verify_package(downloaded, binding) != manifest:
-        raise ValueError("Registry package metadata differs after readback")
-    if probe_with_python(forecast_python, FAMILY, downloaded, comparison) != local:
-        raise ValueError("downloaded model predictions differ from the pinned fixture")
+    with _store_stage("registry_package_binding"):
+        if verify_package(downloaded, binding) != manifest:
+            raise ValueError("Registry package metadata differs after readback")
+    with _store_stage("registry_prediction_parity"):
+        if probe(forecast_python, FAMILY, downloaded, comparison) != local:
+            raise ValueError("downloaded model predictions differ from the pinned fixture")
     return {
         "name": NAME,
         "version": 1,
@@ -206,6 +233,7 @@ def registry_action(root, package, comparison, binding, manifest, forecast_pytho
         "mode": "research_only",
         "current_champion": False,
         "prediction_parity": True,
+        "forecast_agent_fixture": not register,
         **settings,
     }
 
@@ -271,6 +299,9 @@ def main():
                     register=args.operation == "register",
                 )
         print(json.dumps(result, sort_keys=True))
+    except StoreFailure as error:
+        print(exception_context(error))
+        return 1
     except Exception as error:
         print(f"stage={stage} {exception_context(error)}")
         return 1
