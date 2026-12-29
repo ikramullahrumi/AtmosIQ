@@ -197,6 +197,41 @@ def published_issue(published_files):
     return store, slot, handoff
 
 
+def test_dashboard_export_reads_only_the_complete_public_projection(published_issue, tmp_path):
+    from atmosiq.dashboard_data import live_snapshot
+    from atmosiq.dashboard_feed import verified_snapshot
+
+    store, slot, handoff = published_issue
+    saved = store.files[key(slot, "public.json")]
+    marker = store.files[key(slot, "complete.json")]
+    first = verified_snapshot(slot, canonical(handoff), marker, saved)
+    assert verified_snapshot(slot, canonical(handoff), marker, saved, previous=first) == saved
+    path = tmp_path / "public.json"
+    path.write_bytes(first)
+    result = live_snapshot(str(path))
+    assert result == handoff["public"]["content"]
+    assert all(row["method"] != "trained_model" for row in result["forecasts"])
+    assert "forecasts" in result and "feature_key" not in result
+
+
+@pytest.mark.parametrize("broken", ["completion", "public", "previous"])
+def test_dashboard_export_rejects_mismatched_or_rewritten_publication(published_issue, broken):
+    from atmosiq.dashboard_feed import verified_snapshot
+
+    store, slot, handoff = published_issue
+    marker = store.files[key(slot, "complete.json")]
+    saved = store.files[key(slot, "public.json")]
+    previous = None
+    if broken == "completion":
+        marker = canonical({**json.loads(marker), "publication_id": "0" * 64})
+    elif broken == "public":
+        saved = saved + b"\n"
+    else:
+        previous = saved + b"\n"
+    with pytest.raises(ValueError):
+        verified_snapshot(slot, canonical(handoff), marker, saved, previous=previous)
+
+
 def seal_handoff(handoff):
     handoff.pop("publication_id", None)
     handoff["public"]["sha256"] = digest(handoff["public"]["content"])

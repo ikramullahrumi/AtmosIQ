@@ -24,6 +24,31 @@ URL can include ?data=demo. Unavailable live access stays unavailable. The
 app does not load an SDK or invoke models, provider calls or hosted writes
 on page requests. Only the lightweight public metadata is ingested.
 
+## Connecting a verified live feed
+
+After the private hourly pipeline has a completed issue, retrieve its
+`handoff.json`, `complete.json` and `public.json` from durable storage using a
+reviewed read-only account. Export the exact public envelope locally:
+
+```powershell
+python -m atmosiq.dashboard_feed --slot $slot --handoff handoff.json `
+  --completion complete.json --public-readback public.json --output current.json
+```
+
+When updating an existing public feed, also pass the current served file as
+`--previous-public`. The exporter rejects older issues, conflicting bytes for
+the same issue, missing publication confirmation and any disagreement between
+private and public projections. The original issue time, freshness, source
+provenance and forecast method labels are preserved. Only `current.json` is
+intended for an approved public endpoint. The private handoff and completion
+marker stay in protected storage.
+
+For the existing Community Cloud application, set `ATMOSIQ_SNAPSHOT` to the
+reviewed HTTPS URL for `current.json` and verify byte-level readback and
+signed-out Live mode on the existing app URL. This uses no application-level
+Hopsworks credential. Keep the unavailable state until the first real completed
+publication has passed readback and is approved for public distribution.
+
 Set ATMOSIQ_RESEARCH to a verified research export. To build one from the
 existing artifacts:
 
