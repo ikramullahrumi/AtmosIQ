@@ -641,7 +641,19 @@ def make_frame(rows, columns):
     import pandas as pd
 
     frame = pd.DataFrame(rows, columns=columns)
-    types = {"string": "string", "integer": "Int64", "float": "Float64", "boolean": "boolean"}
+    # The SDK compares string lengths even for all-null columns. A NaN length
+    # is safe to compare and Arrow still retains the nullable string type.
+    try:
+        strings = pd.StringDtype(storage="python", na_value=float("nan"))
+    except TypeError:
+        # Pandas 2.2 exposes the same missing-value semantics via this storage.
+        strings = pd.StringDtype(storage="pyarrow_numpy")
+    types = {
+        "string": strings,
+        "integer": "Int64",
+        "float": "Float64",
+        "boolean": "boolean",
+    }
     for name, dtype in columns.items():
         frame[name] = (
             pd.to_datetime(frame[name], utc=True)

@@ -341,6 +341,34 @@ class IssueHour:
         return ("issue_hour", slot)
 
 
+def test_nullable_hourly_strings_keep_schema_and_pass_pinned_sdk_validation(approved_capture):
+    schema = pytest.importorskip("hsfs.core.schema_validation")
+    from types import SimpleNamespace
+
+    from hsfs.engine.python import Engine
+
+    slot, bundle, _ = approved_capture
+    item = json.loads(bundle)["files"]["features.json"]
+    row = feature_store.feature_record(json.loads(base64.b64decode(item, validate=True)))
+    group = feature_store.FEATURES
+    checked, frame = feature_store._hourly_frame(slot, row)
+    assert any(frame[name].isna().all() for name, kind in group.columns.items() if kind == "string")
+    derived = Engine._parse_schema_feature_group(None, frame, "DELTA")
+    types = {"integer": "bigint", "float": "double"}
+    assert {column.name: column.type for column in derived} == {
+        name: types.get(kind, kind) for name, kind in group.columns.items()
+    }
+    validator = schema.PandasValidator()
+    remote = SimpleNamespace(columns=[], primary_key=group.primary_key, id=None)
+    validator._validate_schema(remote, frame, derived)
+    for column in derived:
+        if column.type == "string":
+            column.online_type = "varchar(100)"
+    remote.columns, remote.id = derived, 1
+    validator._validate_schema(remote, frame, derived)
+    assert feature_store._normalized_rows(frame, group) == checked
+
+
 @pytest.mark.parametrize(
     ("failure", "stage", "message", "queries"),
     [

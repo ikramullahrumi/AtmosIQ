@@ -265,6 +265,15 @@ cross-runner recovery with the owner before enabling schedules.
 
 ## Hourly feature qualification diagnostics
 
+Hopsworks 5.2.1's Pandas validator can compare `pd.NA` as a Boolean when
+a nullable text column consists entirely of nulls. The pinned 230-column
+hourly row has eight such text columns. The wire frame uses nullable text
+with a NaN missing-value representation so SDK length validation works
+while Arrow preserves the string types and nulls. Canonical row values,
+primary keys, timestamp checks and fresh two-upsert readback are preserved.
+Verify the correction through the protected one-slot hourly qualification
+before declaring hosted persistence complete.
+
 After release and execution approval, the manual **Inspect hosted hourly
 feature** workflow runs on `main` in `atmosiq-operations`. It requires
 `confirmed=true`, an owner-reviewed deployment and the existing smoke
