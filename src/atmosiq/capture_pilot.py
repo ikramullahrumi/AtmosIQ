@@ -4,7 +4,7 @@ import json
 import os
 import re
 import subprocess
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from atmosiq.time import HOUR, timestamp, utc_hour, utc_key
@@ -12,6 +12,8 @@ from atmosiq.time import HOUR, timestamp, utc_hour, utc_key
 REPOSITORY = "ikramullahrumi/AtmosIQ"
 WORKFLOW = "capture-pilot.yml"
 CRON = "11 * * * *"
+START_MINUTE = 11
+CAPTURE_STOP_MINUTE = 55
 SLOT_LIMIT = 168
 BUNDLE_LIMIT = 128 * 1024
 RUN_SECONDS = 600
@@ -59,7 +61,7 @@ def check_slot(config, slot, now):
         raise PilotStop("invalid_runner_context")
     if not start <= slot < end:
         raise PilotStop("outside_pilot_window")
-    if slot != utc_hour(now) or now.minute >= 55:
+    if slot != utc_hour(now) or now.minute >= CAPTURE_STOP_MINUTE:
         raise PilotStop("capture_window_missed")
     if slot >= start + 48 * HOUR and config.get("ATMOSIQ_CAPTURE_REVIEWED_START") != utc_key(start):
         raise PilotStop("review_due")
@@ -76,9 +78,11 @@ def admit(config, now, current, previous):
         raise PilotStop("unexpected_trigger")
     created = timestamp(current["created_at"])
     slot = utc_hour(created)
-    if not 11 <= created.minute <= 25 or created > now:
+    if created.minute < START_MINUTE or created > now:
         raise PilotStop("capture_window_missed")
     check_slot(config, slot, now)
+    if now + timedelta(seconds=RUN_SECONDS) >= slot + timedelta(minutes=CAPTURE_STOP_MINUTE):
+        raise PilotStop("capture_window_missed")
     start, _ = window(config)
     spent = 0
     completed = 0
@@ -137,7 +141,17 @@ def _history(start):
         run["id"] == runs["id"] for run in history
     ):
         raise PilotStop("invalid_run_history")
-    return runs, history
+    # A skipped rerun can replace the rollup of an earlier failed or billed attempt.
+    originals = []
+    for run in history:
+        if run["id"] != runs["id"] and run["run_attempt"] > 1:
+            original = _gh(f"repos/{REPOSITORY}/actions/runs/{run['id']}/attempts/1")
+            identity = ("id", "workflow_id", "created_at", "head_sha", "head_branch", "event")
+            if original["run_attempt"] != 1 or any(original[key] != run[key] for key in identity):
+                raise PilotStop("invalid_run_history")
+            run = original
+        originals.append(run)
+    return runs, originals
 
 
 def main():

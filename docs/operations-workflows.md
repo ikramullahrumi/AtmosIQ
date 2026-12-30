@@ -335,12 +335,17 @@ without automatically changing the capture worker. Set
 `ATMOSIQ_CAPTURE_REVIEWED_START` to this pilot's exact start after the 48-hour
 evidence review. The pilot pauses acquisitions at 48 hours until then.
 
-The UTC `:11` trigger admits jobs GitHub created between minutes 11 and 25
-of that same hour. A job that reaches a different hour or the last five minutes
-cannot collect or write. Serial execution and the immutable path prevent
+The UTC `:11` trigger uses the UTC hour of the recorded GitHub run creation.
+Admission accepts a delayed first attempt when the run was created at or after
+`:11` and the full ten-minute reservation still fits before `:55` of that hour.
+Admission therefore closes at `:45`. Each capture phase still requires the
+admitted hour and stops at `:55`. The stored issue cutoff and receipt times
+come from actual acquisition. Serial execution and the immutable path prevent
 duplicate writes. The runner reads a bounded GitHub Actions history before
 accessing capture credentials. Prior failed, cancelled or timed-out runs stop
-subsequent acquisitions in the same pilot window. A missing or inconsistent
+subsequent acquisitions in the same pilot window. Admission accounts for the
+original attempt when a skipped rerun has replaced its GitHub rollup.
+A missing or inconsistent
 history also stops admission. GitHub can drop or delay scheduled triggers.
 Record absent hours as gaps and preserve their actual availability status.
 
