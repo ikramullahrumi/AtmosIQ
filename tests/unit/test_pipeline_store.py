@@ -12,13 +12,95 @@ import pytest
 import yaml
 from test_operational import clock_after, fixture_fetch, payload
 
-from atmosiq import capture_access, feature_store, pipeline_store, prospective
+from atmosiq import (
+    capture_access,
+    feature_store,
+    pipeline_store,
+    prospective,
+    qualified_publication,
+)
 from atmosiq.ingestion import operational
 from atmosiq.ingestion.providers import open_meteo
 from atmosiq.mlops import capture_bundle, key
 from atmosiq.pipeline_store import Dataset
 from atmosiq.publication import canonical
 from atmosiq.time import HOUR, timestamp
+
+
+@pytest.mark.parametrize("reason", ["history", "same_slot", "inventory_incomplete"])
+def test_qualified_publication_stops_before_writes_on_conflict(monkeypatch, reason):
+    writer = qualified_publication
+    monkeypatch.setattr(writer, "now", lambda: timestamp("2026-12-30T19:00:00Z"))
+    prior = f"{prospective.PILOT_DATASET}/20261229T19Z"
+    listings = {
+        prospective.PILOT_DATASET: [prior, writer.FOLDER],
+        prior: [f"{prior}/ledger.sqlite.gz" if reason == "history" else f"{prior}/capture.json"],
+    }
+    if reason == "inventory_incomplete":
+        listings[prospective.PILOT_DATASET] = [writer.FOLDER] * (writer.HISTORY_LIMIT + 1)
+    monkeypatch.setattr(
+        writer,
+        "_dataset_metadata",
+        lambda _client, name: {}
+        if reason == "same_slot" and name.endswith("/handoff.json")
+        else None,
+    )
+    api = SimpleNamespace(list=lambda name, *, limit: listings[name][:limit])
+    with pytest.raises(feature_store.StoreFailure, match="retention_preflight"):
+        writer.first_publication(api, object())
+
+
+def test_qualified_publication_never_connects_after_start_cutoff(monkeypatch, tmp_path):
+    writer = qualified_publication
+    monkeypatch.setattr(writer, "now", lambda: writer.LATEST_START)
+    monkeypatch.setattr(writer, "_connect", lambda: pytest.fail("unexpected network operation"))
+    with pytest.raises(feature_store.StoreFailure, match="reviewed_publication_identity"):
+        writer.publish("unused", tmp_path)
+
+
+def test_qualified_publication_cross_slot_preflight_rejects_before_lookup(monkeypatch):
+    writer = qualified_publication
+    monkeypatch.setattr(writer, "now", lambda: timestamp("2026-12-30T19:00:00Z"))
+    monkeypatch.setattr(writer, "_lookup_group", lambda *_args, **_kwargs: pytest.fail("lookup"))
+    group = pipeline_store.ATTEMPTS
+    rows = [
+        {
+            "run_id": "other-slot",
+            "issue_time": writer.SLOT - HOUR,
+            "status": "completed",
+            "health": "degraded",
+            "payload": "{}",
+        }
+    ]
+    with pytest.raises(ValueError, match="cross-slot"):
+        writer.prepare_batches(object(), [(group, rows)])
+
+
+def test_qualified_publication_marker_stays_last_and_readback_failure_stops(monkeypatch, tmp_path):
+    writer = qualified_publication
+    monkeypatch.setattr(writer, "now", lambda: timestamp("2026-12-30T19:00:00Z"))
+    monkeypatch.setattr(
+        writer, "reviewed_objects", lambda *_: ({}, dict.fromkeys(writer.OBJECT_SHA))
+    )
+    monkeypatch.setattr(writer, "_connect", lambda: (None, None))
+    monkeypatch.setattr(writer, "first_publication", lambda *_: None)
+    monkeypatch.setattr(writer, "pinned_capture", lambda *_: [])
+    monkeypatch.setattr(writer, "store_connection", lambda: None)
+    monkeypatch.setattr(writer, "publication_batches", lambda _: ["records"])
+    monkeypatch.setattr(writer, "marker_batches", lambda _: ["markers"])
+    monkeypatch.setattr(writer, "prepare_batches", lambda _store, batches: batches)
+    writes = []
+    monkeypatch.setattr(writer, "persist_rows", lambda _, batches: writes.extend(batches) or {})
+
+    def put(_scratch, name, _blob):
+        writes.append(name)
+        if name == "public.json":
+            raise ValueError("readback mismatch")
+
+    monkeypatch.setattr(writer, "put_object", put)
+    with pytest.raises(ValueError, match="readback mismatch"):
+        writer.publish("packet", tmp_path)
+    assert writes == ["records", "ledger.sqlite.gz", "handoff.json", "public.json"]
 
 
 @pytest.mark.parametrize(
