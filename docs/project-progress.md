@@ -1,16 +1,16 @@
 # AtmosIQ implementation status
 
-The runnable implementation and Python CI are on [develop](https://github.com/ikramullahrumi/AtmosIQ/tree/develop). The default branch [main](https://github.com/ikramullahrumi/AtmosIQ/tree/main) contains the repository landing files and remains the release branch. There is no public deployment. The collection workflow on `develop` has a manual pilot path and a guarded hourly schedule. Production scheduling is disabled.
+Reviewed qualification releases are on [main](https://github.com/ikramullahrumi/AtmosIQ/tree/main). The [public dashboard](https://atmosiq-shine.streamlit.app/) supports signed-out demonstration access and an explicit unavailable-live state. The [technical report](final-technical-report.md) and [issue #38](https://github.com/ikramullahrumi/AtmosIQ/issues/38) track hosted acceptance.
 
-## Implemented on develop
+## Implementation and qualification
 
 | Area | Evidence | Remaining scope |
 | --- | --- | --- |
 | Historical acquisition and EDA | 17,520 aligned UTC hours from 315 checkpoints, seasonal and full-period analysis, and stable acquisition identities. [Historical assessment](lahore-full-history.md) · [Archive provenance PR](https://github.com/ikramullahrumi/AtmosIQ/pull/19) | Historical publication timing and independent target validation. |
-| Operational data and features | GFS and CAMS capture pilot, point-in-time feature generation, and local schema and recovery coverage. [Forecasting data](forecasting-data.md) · [Pilot recovery PR](https://github.com/ikramullahrumi/AtmosIQ/pull/23) | Hosted Feature Store behavior, durable recovery, and production scheduling. |
+| Operational data and features | Two protected prospective captures and immutable replay passed. Hopsworks verified the pinned capture and the 230-column engineered feature. The first scheduled admission skipped acquisition after GitHub created the run outside the authorized window. [Hosted hourly run](https://github.com/ikramullahrumi/AtmosIQ/actions/runs/52585990224) · [Scheduled run](https://github.com/ikramullahrumi/AtmosIQ/actions/runs/52647186322) | Successful scheduled acquisition and recurring engineered feature production. |
 | Forecasting research | Climatology, persistence, SARIMAX, Random Forest, and LSTM cover eight outputs and 24 horizons in retrospective validation. [Baselines](baseline-forecasting.md) · [SARIMAX](sarimax-forecasting.md) · [Random Forest](random-forest-forecasting.md) | Independent observed outcomes, final-test evaluation, and model promotion. |
-| Benchmark publication | Local immutable generations with artifact verification, legacy adoption, and reload parity. [Artifact guide](benchmark-artifacts.md) · [Publication PR](https://github.com/ikramullahrumi/AtmosIQ/pull/21) | Hosted model registration and promotion. |
-| Continuous integration | Ruff and 119 tests passed on the reviewed architecture and recovery change. [Python CI](https://github.com/ikramullahrumi/AtmosIQ/actions/runs/48852523977) | The Actions runtime deprecation warning remains deferred. |
+| Benchmark and Registry artifacts | Independent Hopsworks retrieval and checksum verification exercised the existing research-only SARIMAX package through the Forecast Agent. [Registry run](https://github.com/ikramullahrumi/AtmosIQ/actions/runs/52587945408) | Compatible operational model binding, prospective comparison and champion qualification. |
+| Continuous integration | The cutoff-precision fix passed all four native jobs before and after merge. [PR #67](https://github.com/ikramullahrumi/AtmosIQ/pull/67) · [Post-merge CI](https://github.com/ikramullahrumi/AtmosIQ/actions/runs/52597306685) | Track ongoing hosted verification separately from CI. |
 
 ## Scientific evaluation
 
@@ -18,7 +18,7 @@ The scientific v2 comparison has verified baseline, SARIMAX, Random Forest, and 
 
 ## Remaining deliverables
 
-- The one-time [final retrospective evaluation](final-retrospective.md) is complete. The frozen routing remains a candidate portfolio. The [operational interface and storage milestone](operational-infrastructure.md) has local fixtures and awaits hosted access.
-- Verify hosted Feature Store and Model Registry behavior. Connect inference, training, and model promotion to evidence from scheduled and drift-triggered workflows.
-- The [four LangGraph agents](agents.md) are integrated in develop with ledger checkpoints. Hosted activity storage and prospective monitoring remain pending. The [automation workflow](operations-workflows.md) records local recovery evidence and the remaining hosted and operational qualification steps.
-- Deploy the public dashboard and demonstrate the full hosted workflow. The [requirements](requirements.md) record the assignment deliverables, source distinctions, and submission deadline.
+- Preserve the [retrospective evaluation](final-retrospective.md) and frozen routing while obtaining mature, common-key comparisons for source-compatible operational models.
+- Continue the bounded capture pilot with the January 1 review before hour 49. Qualify recurring feature persistence, hosted inference, and eligible scheduled and drift-triggered training as separate steps.
+- Verify current hosted agent activity, prospective monitoring and live wording. The [four LangGraph agents](agents.md) share a ledger, and a new runner verified isolated checkpoint recovery. [Recovery run](https://github.com/ikramullahrumi/AtmosIQ/actions/runs/52529002797)
+- Verify one current durable publication on the existing public dashboard. The [requirements](requirements.md) record all assignment acceptance criteria.
