@@ -83,6 +83,24 @@ def test_delayed_trigger_cannot_write_another_hour(config):
         pilot.admit(config, START + timedelta(hours=1, minutes=15), current(), [])
 
 
+def test_late_same_hour_trigger_can_use_remaining_window(config):
+    run = {**current(), "created_at": "2026-12-30T00:36:10Z"}
+    assert pilot.admit(config, START + timedelta(minutes=36, seconds=21), run, []) == START
+
+
+@pytest.mark.parametrize(("created", "now"), [(10, 12), (36, 45), (45, 46), (36, 35)])
+def test_admission_reserves_full_capture_window(config, created, now):
+    run = {**current(), "created_at": utc_key(START + timedelta(minutes=created))}
+    with pytest.raises(pilot.PilotStop, match="capture_window_missed"):
+        pilot.admit(config, START + timedelta(minutes=now), run, [])
+
+
+def test_phase_guard_still_expires_at_minute_55(config):
+    pilot.check_slot(config, START, START + timedelta(minutes=54, seconds=59))
+    with pytest.raises(pilot.PilotStop, match="capture_window_missed"):
+        pilot.check_slot(config, START, START + timedelta(minutes=55))
+
+
 def test_pilot_stops_at_exclusive_end(config):
     end = START + timedelta(days=7)
     with pytest.raises(pilot.PilotStop, match="outside_pilot_window"):
@@ -119,6 +137,37 @@ def test_runner_budget_reserves_full_upcoming_timeout(config):
     assert pilot.admit(config, now, current(slot), history[:-1]) == slot
     with pytest.raises(pilot.PilotStop, match="pilot_budget_exhausted"):
         pilot.admit(config, now, current(slot), history)
+
+
+@pytest.mark.parametrize("original_outcome", ["success", "failure"])
+def test_history_uses_original_attempt_instead_of_skipped_rerun(
+    config, monkeypatch, original_outcome
+):
+    next_slot = START + pilot.HOUR
+    active = current(next_slot)
+    original = previous(START, conclusion=original_outcome)
+    rerun = {**original, "run_attempt": 2, "conclusion": "skipped"}
+    endpoint = f"repos/{pilot.REPOSITORY}/actions"
+    calls = {
+        f"{endpoint}/runs/9": active,
+        f"{endpoint}/workflows/{pilot.WORKFLOW}/runs": {
+            "total_count": 2,
+            "workflow_runs": [active, rerun],
+        },
+        f"{endpoint}/runs/8/attempts/1": original,
+    }
+    monkeypatch.setenv("GITHUB_RUN_ID", "9")
+    monkeypatch.setattr(pilot, "_gh", lambda path, *_: calls[path])
+    recorded, history = pilot._history(START)
+    assert recorded == active and history == [active, original]
+    # One second less than the conservative reservation plus original time.
+    monkeypatch.setattr(pilot, "TOTAL_SECONDS", pilot.RUN_SECONDS + 102)
+    reason = "previous_run_failed" if original_outcome == "failure" else "pilot_budget_exhausted"
+    with pytest.raises(pilot.PilotStop, match=reason):
+        pilot.admit(config, next_slot + timedelta(minutes=12), recorded, history)
+    calls[f"{endpoint}/runs/8/attempts/1"] = {**original, "workflow_id": 99}
+    with pytest.raises(pilot.PilotStop, match="invalid_run_history"):
+        pilot._history(START)
 
 
 def test_pilot_store_refuses_oversize_capture_before_hosted_connection(monkeypatch, tmp_path):
