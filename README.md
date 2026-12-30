@@ -1,30 +1,31 @@
 # AtmosIQ
 
-AtmosIQ is a Lahore weather and air-quality forecasting project for 10Pearls SHINE Cohort 10. The current implementation is on [develop](https://github.com/ikramullahrumi/AtmosIQ/tree/develop). The default branch, `main`, is reserved for releases.
+AtmosIQ is a Lahore weather and air-quality forecasting project for 10Pearls SHINE Cohort 10. Reviewed qualification releases are available on [main](https://github.com/ikramullahrumi/AtmosIQ/tree/main). The [public Streamlit dashboard](https://atmosiq-shine.streamlit.app/) provides demonstration mode and reports current live-feed availability.
 
 | Area | Current capability |
 | --- | --- |
 | Historical data | Hourly ERA5 reanalysis, archived GFS UV forecasts, and CAMS modeled US AQI via Open-Meteo. The frozen research archive covers 17,520 hours from December 2024 through November 2026 and retains source and grid provenance. |
-| Forecasting research | Climatology, same-hour-yesterday persistence, SARIMAX, and Random Forest cover horizons +1 through +24. The six categories yield eight outputs: AQI, temperature, total precipitation, rain probability, relative humidity, UV index, wind speed, and wind direction. |
-| Evaluation and artifacts | Retrospective validation uses archive proxies. Historical publication times and accuracy against independent observations remain unverified. Local benchmark generations bind checksums, provenance, and comparison inputs. Final-test results remain sealed. |
-| Operational collection | The local single-writer pilot captures GFS weather and CAMS AQI, checks hourly coverage, and generates point-in-time features before publishing an issue. Pilot recovery has offline regression coverage. |
-| Hosted services and deployment | Raw and engineered Feature Store contracts have offline coverage. Hosted Hopsworks compatibility and durable recovery remain unverified. Production scheduling is disabled, and the public dashboard has yet to be released. |
+| Forecasting research | Climatology, same-hour-yesterday persistence, SARIMAX, Random Forest and PyTorch LSTM cover hours +1 through +24 for all eight outputs. |
+| Evaluation and artifacts | Retrospective validation uses archive proxies. Benchmark generations retain their checksums, provenance and comparison inputs. Operational evaluation uses verified receipt times and independent target evidence. The frozen retrospective holdout stays sealed. |
+| Operational collection | GFS and CAMS data pass capture coverage and immutable readback checks. The bounded unattended capture pilot has an approved UTC window, resource limits and a 48-hour review. |
+| Hosted services and deployment | Hopsworks qualification verified raw capture and engineered feature readback, repeat-upsert idempotency, research Registry retrieval and isolated recovery. The public live feed and source-compatible trained-model qualification remain open. |
 
-LSTM, LangGraph agents, SHAP or LIME explanations, hosted model registration, automated retraining, and public deployment are planned. See the [implementation status](docs/project-progress.md) and [requirements](docs/requirements.md).
+The four LangGraph agents share a Forecast Ledger. The research dashboard exposes verified TreeSHAP evidence where available. See the [technical report](docs/final-technical-report.md), [implementation status](docs/project-progress.md) and [requirements](docs/requirements.md) for acceptance evidence and remaining work.
 
 ## Install and run the offline example
 
-Clone or check out `develop` and run these commands from the repository root with Python 3.13.
+Check out `main` and run these commands from the repository root with Python 3.13.
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e '.[dev,forecast,forest]'
+.\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements/forecast-windows.txt -r requirements/dashboard-windows.txt
+.\.venv\Scripts\python.exe -m pip install --no-build-isolation --no-deps -e .
 .\.venv\Scripts\python.exe -m atmosiq.cli ingest --fixture tests/fixtures/open_meteo_lahore_era5.json --start 2025-01-15 --end 2025-01-15 --output artifacts/examples/weather.json
 .\.venv\Scripts\python.exe -m ruff check .
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-On POSIX, replace `.\.venv\Scripts\python.exe` with `.venv/bin/python`. The fixture writes 24 UTC records with quality and provenance metadata. It needs neither provider access nor credentials. The `analysis` extra enables plots. The optional `store` extra is for hosted Feature Store work.
+On Linux, use `.venv/bin/python` and the corresponding `forecast-linux.txt` and `dashboard-linux.txt` locks. The fixture writes 24 UTC records with quality and provenance metadata using local data. The isolated Store runtime uses its own platform lock.
 
 The CLI reads process environment variables. See [configuration examples](.env.example) for `ATMOSIQ_OUTPUT` and `ATMOSIQ_HTTP_TIMEOUT_SECONDS`. The fixture command supplies its own output path. Keep local data and generated files in the ignored `artifacts/` directory.
 
