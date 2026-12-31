@@ -12,9 +12,11 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from atmosiq.feature_store import (
+    ACTIVITY,
+    ATTEMPTS,
     CAPTURES,
     FEATURES,
-    Group,
+    ISSUE_ROWS,
     StoreFailure,
     StoreValidationFailure,
     _store_stage,
@@ -47,49 +49,6 @@ CAPTURE_SHA256 = "11b2e3e45cfebfbd276ea483f665cb04aeb3324e0d73a6ebb51fdfc2c01f2c
 CAPTURE_ROWS = 225
 CAPTURE_ROWS_SHA256 = "1eeb47acaf7d98c5608bb1aa24833f6bf08381314ce2282fcdb06e7e90354484"
 FEATURE_SHA256 = "da2b1bc5328ae66fc467447e85aa9cf422c28ceff4792b6ca8537c7023f658ba"
-ACTIVITY = Group(
-    "lahore_agent_activity",
-    1,
-    ("event_id",),
-    "issue_time",
-    {
-        "event_id": "string",
-        "run_id": "string",
-        "kind": "string",
-        "issue_time": "timestamp",
-        "recorded_at": "timestamp",
-        "payload": "string",
-    },
-    (),
-)
-ATTEMPTS = Group(
-    "lahore_operational_issues",
-    1,
-    ("run_id",),
-    "issue_time",
-    {
-        "run_id": "string",
-        "issue_time": "timestamp",
-        "status": "string",
-        "health": "string",
-        "payload": "string",
-    },
-    (),
-)
-ISSUE_ROWS = Group(
-    "lahore_operational_forecasts",
-    1,
-    ("run_id", "output", "horizon"),
-    "issue_time",
-    {
-        "run_id": "string",
-        "output": "string",
-        "horizon": "integer",
-        "issue_time": "timestamp",
-        "payload": "string",
-    },
-    (),
-)
 
 
 class Dataset:
@@ -160,8 +119,7 @@ def recover(store, slot, root, database, hours):
                 restored = True
 
 
-def publish_issue(handoff, *, verify_repeat=False):
-    validate_handoff(handoff)
+def publication_batches(handoff):
     metadata, rows = handoff["metadata"], handoff["forecasts"]
     result = publication_result(handoff)
     run_id = result["run_id"]
@@ -194,7 +152,12 @@ def publish_issue(handoff, *, verify_repeat=False):
     if metadata["state"] == "completed":
         records, _ = ledger_sample(metadata, rows)
         groups.append(records)
-    return hosted_samples(groups, verify_repeat=verify_repeat)
+    return groups
+
+
+def publish_issue(handoff, *, verify_repeat=False):
+    validate_handoff(handoff)
+    return hosted_samples(publication_batches(handoff), verify_repeat=verify_repeat)
 
 
 def publish_markers(dataset, handoff):
@@ -205,6 +168,10 @@ def publish_markers(dataset, handoff):
             snapshot.read_bytes() != canonical(handoff["public"])
         ):
             raise ValueError("verified public snapshot required before issue markers")
+    return hosted_samples(marker_batches(handoff))
+
+
+def marker_batches(handoff):
     result = publication_result(handoff)
     metadata = handoff["metadata"]
     marker = {
@@ -219,7 +186,7 @@ def publish_markers(dataset, handoff):
         _, completed = ledger_sample(metadata, handoff["forecasts"])
         groups.append(completed)
     groups.append((ATTEMPTS, [marker]))
-    return hosted_samples(groups)
+    return groups
 
 
 def _readback_slot(value):

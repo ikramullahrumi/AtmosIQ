@@ -303,6 +303,49 @@ LEDGER_ISSUES = Group(
     },
     (),
 )
+ACTIVITY = Group(
+    "lahore_agent_activity",
+    1,
+    ("event_id",),
+    "issue_time",
+    {
+        "event_id": "string",
+        "run_id": "string",
+        "kind": "string",
+        "issue_time": "timestamp",
+        "recorded_at": "timestamp",
+        "payload": "string",
+    },
+    (),
+)
+ATTEMPTS = Group(
+    "lahore_operational_issues",
+    1,
+    ("run_id",),
+    "issue_time",
+    {
+        "run_id": "string",
+        "issue_time": "timestamp",
+        "status": "string",
+        "health": "string",
+        "payload": "string",
+    },
+    (),
+)
+ISSUE_ROWS = Group(
+    "lahore_operational_forecasts",
+    1,
+    ("run_id", "output", "horizon"),
+    "issue_time",
+    {
+        "run_id": "string",
+        "output": "string",
+        "horizon": "integer",
+        "issue_time": "timestamp",
+        "payload": "string",
+    },
+    (),
+)
 
 
 def feature_record(row: dict) -> dict:
@@ -414,6 +457,18 @@ def checked_rows(group: Group, rows: list[dict], *, store_precision: bool = True
 
 
 def _validate_domain(group: Group, row: dict) -> None:
+    if group in (ACTIVITY, ATTEMPTS, ISSUE_ROWS):
+        from atmosiq.forecast import ISSUE_KEYS
+
+        # The handoff validator checks payload contents before these wrappers are built.
+        if (
+            row["issue_time"] != utc_hour(row["issue_time"])
+            or not row["run_id"]
+            or (group == ACTIVITY and row["recorded_at"] < row["issue_time"])
+            or (group == ISSUE_ROWS and (row["output"], row["horizon"]) not in ISSUE_KEYS)
+        ):
+            raise ValueError("publication wrapper has invalid issue metadata")
+        return
     if row["location_id"] != CITY:
         raise ValueError("feature-store location must be Lahore")
     if group in (LEDGER_ROWS, LEDGER_ISSUES):

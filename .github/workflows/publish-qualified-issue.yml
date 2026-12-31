@@ -1,0 +1,58 @@
+name: Publish the qualified Lahore issue
+
+on:
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: Exact approved UTC capture slot
+        type: string
+        required: true
+      publication_id:
+        description: Exact reviewed handoff publication ID
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atmosiq-hosted-lahore
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 && inputs.slot == '2026-12-30T18:00:00Z' &&
+      inputs.publication_id == '5b21f5118b5eeb25e4c459c3a07e328d761fa735c8854adf5eeb6a6766288a82'
+    environment: atmosiq-operations
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check the authorized start window
+        run: '[ "$(date -u +%s)" -lt "$(date -u -d 2026-12-30T19:52:06Z +%s)" ]'
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install the locked Store runtime
+        run: |
+          set -euo pipefail
+          python -m venv .store
+          .store/bin/python -m pip install --require-hashes -r requirements/store-linux.txt
+          .store/bin/python -m pip install --no-deps --no-build-isolation -e .
+          .store/bin/python -m pip check
+      - name: Publish and read back the exact reviewed issue
+        env:
+          HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
+          HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
+          PIPELINE_DATASET: ${{ vars.ATMOSIQ_PIPELINE_DATASET }}
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+          ATMOSIQ_REVIEWED_PUBLICATION: ${{ secrets.ATMOSIQ_REVIEWED_PUBLICATION }}
+          PUBLISH_SLOT: ${{ inputs.slot }}
+          PUBLISH_CONFIRMATION: ${{ inputs.publication_id }}
+        run: |
+          set -euo pipefail
+          .store/bin/python -m atmosiq.qualified_publication | tee -a "$GITHUB_STEP_SUMMARY"
