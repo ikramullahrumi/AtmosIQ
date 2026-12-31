@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import sys
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -23,7 +24,7 @@ from atmosiq.ingestion import operational
 from atmosiq.ingestion.providers import open_meteo
 from atmosiq.mlops import capture_bundle, key
 from atmosiq.pipeline_store import Dataset
-from atmosiq.publication import canonical
+from atmosiq.publication import canonical, digest
 from atmosiq.time import HOUR, timestamp
 
 
@@ -88,11 +89,13 @@ def test_qualified_publication_marker_stays_last_and_readback_failure_stops(monk
     monkeypatch.setattr(writer, "store_connection", lambda: None)
     monkeypatch.setattr(writer, "publication_batches", lambda _: ["records"])
     monkeypatch.setattr(writer, "marker_batches", lambda _: ["markers"])
-    monkeypatch.setattr(writer, "prepare_batches", lambda _store, batches: batches)
+    monkeypatch.setattr(writer, "prepare_batches", lambda _store, batches, _scope: batches)
     writes = []
-    monkeypatch.setattr(writer, "persist_rows", lambda _, batches: writes.extend(batches) or {})
+    monkeypatch.setattr(
+        writer, "persist_rows", lambda _, batches, _scope: writes.extend(batches) or {}
+    )
 
-    def put(_scratch, name, _blob):
+    def put(_scratch, name, _blob, _scope):
         writes.append(name)
         if name == "public.json":
             raise ValueError("readback mismatch")
@@ -101,6 +104,111 @@ def test_qualified_publication_marker_stays_last_and_readback_failure_stops(monk
     with pytest.raises(ValueError, match="readback mismatch"):
         writer.publish("packet", tmp_path)
     assert writes == ["records", "ledger.sqlite.gz", "handoff.json", "public.json"]
+
+
+def fresh_scope_manifest():
+    return {
+        "slot": "2026-12-31T04:00:00Z",
+        "cutoff": "2026-12-31T04:20:00.412345Z",
+        "deadline": "2026-12-31T06:20:00Z",
+        "capture_size": 62507,
+        "capture_sha256": "a" * 64,
+        "publication_id": "b" * 64,
+        "objects": dict.fromkeys(qualified_publication.OBJECT_NAMES, "c" * 64),
+        "methods": {"provider_fallback": 180, "persistence": 12},
+    }
+
+
+def test_fresh_publication_scope_binds_slot_and_exact_pins(monkeypatch):
+    writer = qualified_publication
+    manifest = fresh_scope_manifest()
+    scope = writer.read_scope(manifest, manifest["slot"], "a" * 64, "b" * 64, digest(manifest))
+    assert scope.folder == "Resources/atmosiq-pilot/20261231T04Z"
+    assert scope.latest_start == timestamp("2026-12-31T05:55:00Z")
+    monkeypatch.setattr(writer, "now", lambda: timestamp("2026-12-31T05:55:00Z"))
+    with pytest.raises(ValueError, match="window is closed"):
+        writer.check_clock(scope, starting=True)
+    writer.check_clock(scope)
+    with pytest.raises(ValueError, match="confirmation|approval contract"):
+        writer.read_scope(manifest, manifest["slot"], "d" * 64, "b" * 64, digest(manifest))
+    with pytest.raises(ValueError, match="confirmed manifest"):
+        writer.read_scope(manifest, manifest["slot"], "a" * 64, "b" * 64, "d" * 64)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("deadline", "2026-12-31T06:20:01Z"),
+        ("cutoff", "2026-12-31T03:59:59Z"),
+        ("capture_size", 131073),
+        ("methods", {"trained_model": 192}),
+        ("methods", {"provider_fallback": 191}),
+        ("objects", {"capture.json": "a" * 64}),
+    ],
+)
+def test_fresh_publication_scope_rejects_expanded_approval(field, value):
+    writer = qualified_publication
+    manifest = {**fresh_scope_manifest(), field: value}
+    with pytest.raises(ValueError, match="approval contract"):
+        writer.read_scope(manifest, manifest["slot"], "a" * 64, "b" * 64, digest(manifest))
+
+
+def test_fresh_publication_has_its_own_protected_entrypoint(monkeypatch, capsys):
+    writer = qualified_publication
+    manifest = fresh_scope_manifest()
+    context = {
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_WORKFLOW_REF": (
+            "ikramullahrumi/AtmosIQ/.github/workflows/publish-fresh-issue.yml@refs/heads/main"
+        ),
+        "HOPSWORKS_HOST": writer.PILOT_HOST,
+        "HOPSWORKS_PROJECT": writer.PILOT_PROJECT,
+        "PIPELINE_DATASET": writer.PILOT_DATASET,
+        "PUBLISH_SLOT": manifest["slot"],
+        "PUBLISH_CONFIRMATION": manifest["publication_id"],
+        "PUBLISH_CAPTURE_SHA256": manifest["capture_sha256"],
+        "PUBLISH_SCOPE_SHA256": digest(manifest),
+        "ATMOSIQ_REVIEWED_PUBLICATION": "synthetic-package",
+    }
+    for name, value in context.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(writer, "decoded_packet", lambda _value: {"scope": manifest})
+    monkeypatch.setattr(writer, "quiet_sdk_output", lambda **_kwargs: nullcontext())
+    dispatched = []
+
+    def publish(packet, _scratch, scope):
+        assert packet == "synthetic-package"
+        dispatched.append(scope)
+        return {"status": "simulated"}
+
+    monkeypatch.setattr(writer, "publish", publish)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    with pytest.raises(SystemExit):
+        writer.main(["--fresh-scope"])
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    monkeypatch.setenv(
+        "GITHUB_WORKFLOW_REF", context["GITHUB_WORKFLOW_REF"].replace("fresh", "qualified")
+    )
+    with pytest.raises(SystemExit):
+        writer.main(["--fresh-scope"])
+    monkeypatch.setenv("GITHUB_WORKFLOW_REF", context["GITHUB_WORKFLOW_REF"])
+    monkeypatch.setenv("ATMOSIQ_REVIEWED_PUBLICATION", "synthetic-package")
+    writer.main(["--fresh-scope"])
+    assert json.loads(capsys.readouterr().out) == {"status": "simulated"}
+    assert [scope.slot for scope in dispatched] == [timestamp(manifest["slot"])]
+
+    workflow = yaml.load(
+        Path(".github/workflows/publish-fresh-issue.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["concurrency"]["group"] == "atmosiq-hosted-lahore"
+    job = workflow["jobs"]["publish"]
+    assert job["environment"] == "atmosiq-operations" and job["timeout-minutes"] == "25"
+    assert "refs/heads/main" in job["if"] and "github.run_attempt == 1" in job["if"]
 
 
 @pytest.mark.parametrize(
