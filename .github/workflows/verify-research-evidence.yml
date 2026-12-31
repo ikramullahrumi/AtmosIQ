@@ -21,6 +21,7 @@ on:
           - registry-readback
           - recovery
           - wording
+          - wording-qualification
           - groq-access
 
 permissions:
@@ -36,10 +37,10 @@ jobs:
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
       github.repository == 'ikramullahrumi/AtmosIQ' &&
       github.sha == inputs.release_sha && inputs.confirmed && github.run_attempt == 1 &&
-      contains(fromJSON('["register","registry-readback","recovery","wording","groq-access"]'), inputs.operation)
+      contains(fromJSON('["register","registry-readback","recovery","wording","wording-qualification","groq-access"]'), inputs.operation)
     runs-on: ubuntu-latest
     environment: atmosiq-operations
-    timeout-minutes: ${{ inputs.operation == 'recovery' && 25 || (inputs.operation == 'wording' || inputs.operation == 'groq-access') && 10 || 15 }}
+    timeout-minutes: ${{ inputs.operation == 'recovery' && 25 || startsWith(inputs.operation, 'wording') && 10 || inputs.operation == 'groq-access' && 10 || 15 }}
     env:
       HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
       HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
@@ -51,13 +52,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - name: Install the locked Hopsworks runtime
-        run: |
-          set -euo pipefail
-          python -m venv .store
-          .store/bin/python -m pip install --require-hashes -r requirements/store-linux.txt
-          .store/bin/python -m pip install --no-deps --no-build-isolation -e .
-          .store/bin/python -m pip check
       - name: Install the locked inference runtime
         if: inputs.operation != 'recovery' && inputs.operation != 'groq-access'
         run: |
@@ -66,6 +60,22 @@ jobs:
           .forecast/bin/python -m pip install --require-hashes -r requirements/forecast-linux.txt
           .forecast/bin/python -m pip install --no-deps --no-build-isolation -e .
           .forecast/bin/python -m pip check
+      - name: Verify one minimal Groq completion
+        if: inputs.operation == 'wording-qualification'
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_MODEL: ${{ vars.GROQ_MODEL }}
+        run: |
+          set -euo pipefail
+          .forecast/bin/python -m atmosiq.qualification_wording completion \
+            2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Install the locked Hopsworks runtime
+        run: |
+          set -euo pipefail
+          python -m venv .store
+          .store/bin/python -m pip install --require-hashes -r requirements/store-linux.txt
+          .store/bin/python -m pip install --no-deps --no-build-isolation -e .
+          .store/bin/python -m pip check
       - name: Verify or register the exact SARIMAX research package
         if: inputs.operation == 'register' || inputs.operation == 'registry-readback'
         env:
@@ -84,7 +94,7 @@ jobs:
           .store/bin/python -m atmosiq.qualification recovery --owner-confirmed \
             2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Read the existing pinned capture
-        if: inputs.operation == 'wording'
+        if: startsWith(inputs.operation, 'wording')
         env:
           HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_SMOKE_API_KEY }}
         run: |
@@ -93,14 +103,15 @@ jobs:
           .store/bin/python -m atmosiq.qualification_wording fetch "$RUNNER_TEMP/capture.json" \
             2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Reconstruct and verify the approved wording packet
-        if: inputs.operation == 'wording'
+        if: startsWith(inputs.operation, 'wording')
         run: |
           set -euo pipefail
           umask 077
           .forecast/bin/python -m atmosiq.qualification_wording prepare "$RUNNER_TEMP/capture.json" \
             "$RUNNER_TEMP/wording.json" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Verify two bounded structured Groq requests
-        if: inputs.operation == 'wording'
+        id: wording
+        if: startsWith(inputs.operation, 'wording')
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
         run: |
@@ -108,6 +119,16 @@ jobs:
           umask 077
           .forecast/bin/python -m atmosiq.qualification_wording send "$RUNNER_TEMP/wording.json" \
             "$RUNNER_TEMP/wording-evidence.json" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Persist and verify the bounded wording call logs
+        if: >-
+          ${{ !cancelled() && inputs.operation == 'wording-qualification' &&
+          (steps.wording.outcome == 'success' || steps.wording.outcome == 'failure') }}
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+        run: |
+          set -euo pipefail
+          .store/bin/python -m atmosiq.qualification_wording log "$RUNNER_TEMP/wording-evidence.json" \
+            2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Verify authenticated Groq model metadata access
         if: inputs.operation == 'groq-access'
         env:

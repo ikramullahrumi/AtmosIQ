@@ -1,4 +1,4 @@
-"""Two protected Groq calls with deterministic fallback and sanitized evidence."""
+"""Protected Groq qualification with deterministic fallback and sanitized evidence."""
 
 import argparse
 import json
@@ -6,6 +6,7 @@ import os
 import re
 import signal
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from hashlib import sha256
 from http.client import HTTPException
 from pathlib import Path
@@ -17,8 +18,12 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from atmosiq.alerts import RULES, assess
 from atmosiq.feature_store import (
+    ACTIVITY,
     capture_inputs,
     exception_context,
+    hosted_feature_store,
+    make_frame,
+    publish_sample,
     quiet_sdk_output,
     raw_at_issue,
 )
@@ -34,7 +39,7 @@ from atmosiq.pipeline_store import (
     restore_capture,
 )
 from atmosiq.prospective import _connect
-from atmosiq.qualification import admit, pinned_download
+from atmosiq.qualification import PILOT_PROJECT, admit, pinned_download
 from atmosiq.registry import routing
 from atmosiq.targets import OUTPUTS
 from atmosiq.time import timestamp
@@ -137,14 +142,7 @@ def verify_groq_model_access(key):
     }
 
 
-def transport(prompt, key):
-    payload = {
-        "model": MODEL,
-        "messages": [{"role": "user", "content": json.dumps(prompt, sort_keys=True)}],
-        "response_format": {"type": "json_object"},
-        "reasoning_effort": "low",
-        "max_completion_tokens": 256,
-    }
+def _complete(payload, key):
     request = Request(
         ENDPOINT,
         data=json.dumps(payload).encode(),
@@ -154,12 +152,49 @@ def transport(prompt, key):
         try:
             with build_opener(NoRedirect()).open(request, timeout=TIMEOUT) as response:
                 data = response.read(MAX_RESPONSE + 1)
+                status = response.status
+                request_id = _request_id(response.headers)
         except HTTPError as error:
             with error:
                 raise GroqRequestRejected(safe_api_error(error)) from None
-    if len(data) > MAX_RESPONSE:
-        raise ValueError("response exceeded the bound")
-    return json.loads(json.loads(data)["choices"][0]["message"]["content"])
+    if status != 200 or len(data) > MAX_RESPONSE:
+        raise ValueError("unexpected completion response")
+    return json.loads(data)["choices"][0]["message"]["content"], status, request_id
+
+
+def verify_groq_completion(key):
+    start = monotonic()
+    payload = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Reply with exactly CONNECTION SUCCESSFUL."}],
+        "max_completion_tokens": 128,
+    }
+    try:
+        content, status, request_id = _complete(payload, key)
+        result = {
+            "status": (
+                "completion_verified"
+                if isinstance(content, str) and content.strip() == "CONNECTION SUCCESSFUL"
+                else "unexpected_completion"
+            ),
+            "http_status": status,
+            "request_id": request_id,
+        }
+    except GroqRequestRejected as error:
+        result = {"status": "completion_rejected", **error.diagnostics}
+    return {"model": MODEL, "latency_ms": round((monotonic() - start) * 1000), **result}
+
+
+def transport(prompt, key):
+    payload = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": json.dumps(prompt, sort_keys=True)}],
+        "response_format": {"type": "json_object"},
+        "reasoning_effort": "low",
+        "max_completion_tokens": 256,
+    }
+    content, _, _ = _complete(payload, key)
+    return json.loads(content)
 
 
 def evaluate(fixture, send):
@@ -325,24 +360,67 @@ def capture_fixture(marker):
     }
 
 
+def log_wording_calls(records, workflow_run):
+    if (
+        not re.fullmatch(r"[0-9]{1,20}", workflow_run)
+        or [row["phase"] for row in records] not in (["alert"], ["alert", "report"])
+    ):
+        raise ValueError("expected the protected workflow instance and bounded wording evidence")
+    run_id = f"groq-qualification:{workflow_run}"
+    rows = [
+        {
+            "event_id": f"{run_id}:{record['phase']}",
+            "run_id": run_id,
+            "kind": "llm_call",
+            "issue_time": READBACK_SLOT,
+            "recorded_at": datetime.now(UTC),
+            "payload": json.dumps(
+                {"model": MODEL, "capture_sha256": CAPTURE_SHA256, **record},
+                sort_keys=True,
+            ),
+        }
+        for record in records
+    ]
+
+    def connect():
+        return hosted_feature_store(expected_project=PILOT_PROJECT)
+
+    with quiet_sdk_output(close_connection=True):
+        return publish_sample(
+            connect(), ACTIVITY, rows, make_frame, fresh_store=connect, allow_create=False
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("fetch", "prepare", "send", "offline", "access"))
+    parser.add_argument(
+        "operation", choices=("fetch", "prepare", "send", "offline", "access", "completion", "log")
+    )
     parser.add_argument("fixture", type=Path, nargs="?")
     parser.add_argument("evidence", type=Path, nargs="?")
     args = parser.parse_args()
     try:
         if args.operation != "offline":
             admit()
-        if args.operation == "access":
+        if args.operation in ("access", "completion"):
             groq_key = os.getenv("GROQ_API_KEY")
             if not groq_key or os.getenv("GROQ_MODEL") != MODEL:
                 raise ValueError("expected the exact protected Groq key and model configuration")
-            result = verify_groq_model_access(groq_key)
+            if args.operation == "access":
+                result = verify_groq_model_access(groq_key)
+                expected = "model_access_verified"
+            else:
+                result = verify_groq_completion(groq_key)
+                expected = "completion_verified"
             print(json.dumps(result, sort_keys=True))
-            return int(result["status"] != "model_access_verified")
+            return int(result["status"] != expected)
         if args.fixture is None:
-            raise ValueError("an exact wording fixture path is required")
+            raise ValueError("an exact wording fixture or evidence path is required")
+        if args.operation == "log":
+            records = json.loads(args.fixture.read_bytes())
+            result = log_wording_calls(records, os.environ["GITHUB_RUN_ID"])
+            print(json.dumps(result, sort_keys=True))
+            return 0
         slot = timestamp(READBACK_SLOT)
         if args.operation == "fetch":
             path = f"{READBACK_DATASET}/{key(slot, 'capture.json')}"
