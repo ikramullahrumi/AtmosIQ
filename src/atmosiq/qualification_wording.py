@@ -1,6 +1,7 @@
 """Protected Groq qualification with deterministic fallback and sanitized evidence."""
 
 import argparse
+import hmac
 import json
 import os
 import re
@@ -14,7 +15,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request, build_opener, getproxies, proxy_bypass
 
 from atmosiq.alerts import RULES, assess
 from atmosiq.feature_store import (
@@ -117,6 +118,37 @@ def safe_api_error(error):
     return result
 
 
+def probe_headers(headers):
+    headers = headers or {}
+    server = headers.get("Server", "").strip().lower()
+    known_server = re.fullmatch(
+        r"(cloudflare|envoy|nginx|istio-envoy|amazons3|awselb|microsoft-iis)"
+        r"(?:/[0-9.]{1,12})?",
+        server,
+    )
+    ray = headers.get("CF-Ray", "")
+    return {
+        "server": known_server[1] if known_server else ("other" if server else None),
+        "via_present": bool(headers.get("Via")),
+        "cf_ray": ray if re.fullmatch(r"[a-fA-F0-9]{16,32}-[A-Z]{3}", ray) else None,
+    }
+
+
+def credential_equivalence(key):
+    tag = os.getenv("GROQ_EQUIVALENCE_TAG", "")
+    release = os.getenv("GITHUB_SHA", "")
+    run = os.getenv("GITHUB_RUN_ID", "")
+    if (
+        not re.fullmatch(r"[a-f0-9]{64}", tag)
+        or not re.fullmatch(r"[a-f0-9]{40}", release)
+        or not re.fullmatch(r"[0-9]{1,20}", run)
+    ):
+        raise ValueError("credential comparison is missing or invalid")
+    challenge = f"AtmosIQ/Groq/v1\nikramullahrumi/AtmosIQ\n{release}\n{run}"
+    actual = hmac.new(key.encode("utf-8"), challenge.encode("ascii"), "sha256").hexdigest()
+    return "match" if hmac.compare_digest(actual, tag) else "mismatch"
+
+
 def verify_groq_model_access(key):
     request = Request(
         MODEL_METADATA_ENDPOINT + quote(MODEL, safe=""),
@@ -142,7 +174,7 @@ def verify_groq_model_access(key):
     }
 
 
-def _complete(payload, key):
+def _complete(payload, key, *, probe=False):
     request = Request(
         ENDPOINT,
         data=json.dumps(payload).encode(),
@@ -153,24 +185,28 @@ def _complete(payload, key):
             with build_opener(NoRedirect()).open(request, timeout=TIMEOUT) as response:
                 data = response.read(MAX_RESPONSE + 1)
                 status = response.status
-                request_id = _request_id(response.headers)
+                headers = response.headers
         except HTTPError as error:
             with error:
-                raise GroqRequestRejected(safe_api_error(error)) from None
+                diagnostics = safe_api_error(error)
+                if probe:
+                    diagnostics["response_headers"] = probe_headers(error.headers)
+                raise GroqRequestRejected(diagnostics) from None
     if status != 200 or len(data) > MAX_RESPONSE:
         raise ValueError("unexpected completion response")
-    return json.loads(data)["choices"][0]["message"]["content"], status, request_id
+    return json.loads(data)["choices"][0]["message"]["content"], status, headers
 
 
 def verify_groq_completion(key):
     start = monotonic()
+    using_proxy = bool(getproxies().get("https")) and not proxy_bypass("api.groq.com")
     payload = {
         "model": MODEL,
         "messages": [{"role": "user", "content": "Reply with exactly CONNECTION SUCCESSFUL."}],
         "max_completion_tokens": 128,
     }
     try:
-        content, status, request_id = _complete(payload, key)
+        content, status, headers = _complete(payload, key, probe=True)
         result = {
             "status": (
                 "completion_verified"
@@ -178,11 +214,17 @@ def verify_groq_completion(key):
                 else "unexpected_completion"
             ),
             "http_status": status,
-            "request_id": request_id,
+            "request_id": _request_id(headers),
+            "response_headers": probe_headers(headers),
         }
     except GroqRequestRejected as error:
         result = {"status": "completion_rejected", **error.diagnostics}
-    return {"model": MODEL, "latency_ms": round((monotonic() - start) * 1000), **result}
+    return {
+        "model": MODEL,
+        "latency_ms": round((monotonic() - start) * 1000),
+        "https_proxy_selected": using_proxy,
+        **result,
+    }
 
 
 def transport(prompt, key):
@@ -410,6 +452,10 @@ def main():
                 result = verify_groq_model_access(groq_key)
                 expected = "model_access_verified"
             else:
+                comparison = credential_equivalence(groq_key)
+                print(json.dumps({"credential_equivalence": comparison}))
+                if comparison != "match":
+                    return 1
                 result = verify_groq_completion(groq_key)
                 expected = "completion_verified"
             print(json.dumps(result, sort_keys=True))

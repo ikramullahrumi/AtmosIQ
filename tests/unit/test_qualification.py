@@ -1,5 +1,6 @@
 import json
 from contextlib import nullcontext
+from hmac import digest as hmac_digest
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -249,28 +250,86 @@ def test_minimal_completion_posts_once_without_structured_options(monkeypatch, c
     }
 
 
-def test_probe_stops_on_rejection_and_reports_only_safe_fields(monkeypatch, capsys):
+@pytest.fixture
+def protected_probe(monkeypatch):
+    key = "fixture-credential"
+    release = "a" * 40
+    tag = hmac_digest(
+        key.encode(), f"AtmosIQ/Groq/v1\nikramullahrumi/AtmosIQ\n{release}\n1234".encode(), "sha256"
+    ).hex()
+    monkeypatch.setattr("sys.argv", ["wording", "completion"])
+    monkeypatch.setattr(wording, "admit", Mock())
+    monkeypatch.setenv("GROQ_API_KEY", key)
+    monkeypatch.setenv("GROQ_MODEL", wording.MODEL)
+    monkeypatch.setenv("GITHUB_SHA", release)
+    monkeypatch.setenv("GITHUB_RUN_ID", "1234")
+    monkeypatch.setenv("GROQ_EQUIVALENCE_TAG", tag)
+    return tag
+
+
+@pytest.mark.parametrize(
+    ("variable", "value", "expected"),
+    [
+        ("GROQ_API_KEY", "other-fixture-credential", "mismatch"),
+        ("GITHUB_RUN_ID", "1235", "mismatch"),
+        ("GITHUB_SHA", "b" * 40, "mismatch"),
+        ("GROQ_EQUIVALENCE_TAG", "", None),
+        ("GROQ_EQUIVALENCE_TAG", "invalid-fixture-tag", None),
+    ],
+)
+def test_probe_requires_same_key_release_and_run(
+    monkeypatch, capsys, protected_probe, variable, value, expected
+):
+    probe = Mock()
+    monkeypatch.setattr(wording, "verify_groq_completion", probe)
+    monkeypatch.setenv(variable, value)
+    assert wording.main() == 1
+    probe.assert_not_called()
+    output = capsys.readouterr().out.strip()
+    if expected is None:
+        assert output == "stage=wording_completion exception=ValueError"
+    else:
+        assert json.loads(output) == {"credential_equivalence": expected}
+
+
+def test_probe_stops_on_rejection_and_reports_only_safe_fields(
+    monkeypatch, capsys, protected_probe
+):
     failure = HTTPError(
         wording.ENDPOINT,
         403,
         "private HTTP detail",
-        {"Content-Type": "text/html"},
+        {
+            "Content-Type": "text/html",
+            "Server": "cloudflare",
+            "CF-Ray": "86eb7bc135a4b6e0-SIN",
+            "Via": "1.1 private.example",
+            "Set-Cookie": "private cookie",
+            "x-request-id": "private request id",
+        },
         BytesIO(b"private error body"),
     )
     requests = Mock(side_effect=failure)
     monkeypatch.setattr(wording, "request_deadline", nullcontext)
     monkeypatch.setattr(wording, "build_opener", lambda _: SimpleNamespace(open=requests))
-    monkeypatch.setattr("sys.argv", ["wording", "completion"])
-    monkeypatch.setattr(wording, "admit", Mock())
-    monkeypatch.setenv("GROQ_API_KEY", "fixture-credential")
-    monkeypatch.setenv("GROQ_MODEL", wording.MODEL)
+    monkeypatch.setattr(wording, "getproxies", lambda: {"https": "http://private.example"})
+    monkeypatch.setattr(wording, "proxy_bypass", lambda _: False)
 
     assert wording.main() == 1
     requests.assert_called_once()
     output = capsys.readouterr().out
     assert "private" not in output and "fixture-credential" not in output
-    receipt = json.loads(output)
+    assert protected_probe not in output
+    verdict, receipt = map(json.loads, output.splitlines())
+    assert verdict == {"credential_equivalence": "match"}
     assert (receipt["http_status"], receipt["body_kind"]) == (403, "html")
+    assert receipt["request_id"] is None
+    assert receipt["https_proxy_selected"] is True
+    assert receipt["response_headers"] == {
+        "server": "cloudflare",
+        "cf_ray": "86eb7bc135a4b6e0-SIN",
+        "via_present": True,
+    }
 
 
 def test_wording_logs_use_only_the_existing_activity_group_and_read_back(monkeypatch):
