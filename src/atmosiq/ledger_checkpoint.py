@@ -206,6 +206,33 @@ def verify_checkpoint(path, slot):
         raise CheckpointError("invalid_forecasts") from None
 
 
+def verify_checkpoint_continuation(previous, candidate, *, forecast_count, activity_count):
+    """Require the preceding ledger plus exactly the approved issue and its records."""
+    additions = {
+        "issues": 1,
+        "forecasts": forecast_count,
+        "agent_state": 1,
+        "activity": activity_count,
+        ARCHIVE: 0,
+    }
+    previous_uri = f"{previous.resolve().as_uri()}?mode=ro&immutable=1"
+    candidate_uri = f"{candidate.resolve().as_uri()}?mode=ro&immutable=1"
+    with closing(sqlite3.connect(candidate_uri, uri=True)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        db.execute("ATTACH DATABASE ? AS preceding", (previous_uri,))
+        for table, added in additions.items():
+            dropped = db.execute(
+                f"SELECT * FROM preceding.{table} EXCEPT SELECT * FROM main.{table} LIMIT 1"
+            ).fetchone()
+            count = db.execute(
+                f"SELECT (SELECT count(*) FROM main.{table}) "
+                f"- (SELECT count(*) FROM preceding.{table})"
+            ).fetchone()[0]
+            if dropped is not None or count != added:
+                raise ValueError("candidate checkpoint does not preserve preceding records")
+
+
 def restore_ledger(path, blob, *, slot=None):
     if len(blob) > MAX_CHECKPOINT:
         raise CheckpointError("invalid_size_or_header")

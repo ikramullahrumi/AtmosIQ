@@ -11,7 +11,7 @@ from test_mlops import Store
 
 from atmosiq import ledger_checkpoint as checkpoint
 from atmosiq.forecast import ISSUE_KEYS, PROVIDER_MODELS, Forecast, Issue, time_key
-from atmosiq.ledger import Ledger
+from atmosiq.ledger import AgentState, Ledger
 from atmosiq.mlops import key, pipeline, verified_archive
 from atmosiq.pipeline_store import recover
 from atmosiq.publication import canonical, digest, project_forecasts
@@ -87,6 +87,50 @@ def archive(store, ledger, issue):
     store.put(key(issue.issue, "public.json"), canonical(public))
     store.put(key(issue.issue, "complete.json"), canonical(result))
     return result
+
+
+@pytest.mark.parametrize("damage", [None, "forecast", "activity", "archive", "extra_issue"])
+def test_checkpoint_continuation_preserves_prior_rows(tmp_path, damage):
+    source = Ledger(tmp_path / "source.sqlite")
+    seed(source, SLOT - timedelta(days=9))
+    old_issue = seed(source, SLOT)
+    source.save_state(AgentState("preceding", old_issue))
+    source.record_activity("preceding", "old-event", "agent", {"marker": "original"})
+    previous_file = tmp_path / "preceding.sqlite"
+    previous = checkpoint.private_ledger(
+        source.path, previous_file, now=SLOT, find_archive=lambda *_: b"verified archive fixture"
+    )
+    candidate_file = tmp_path / "candidate.sqlite"
+    checkpoint.restore_ledger(candidate_file, previous, slot=SLOT)
+    candidate = Ledger(candidate_file)
+    this_issue = seed(candidate, SLOT + timedelta(hours=1))
+    candidate.save_state(AgentState("current", this_issue))
+    candidate.record_activity("current", "new-event", "agent", {"marker": "current"})
+    if damage == "extra_issue":
+        seed(candidate, SLOT + timedelta(hours=2))
+    elif damage is not None:
+        statements = {
+            "forecast": (
+                "UPDATE forecasts SET record = record || ' ' WHERE issue = ?",
+                (time_key(SLOT),),
+            ),
+            "activity": ("UPDATE activity SET record = '{}' WHERE event_id = 'old-event'", ()),
+            "archive": ("UPDATE forecast_archive SET sha256 = ?", ("c" * 64,)),
+        }
+        sql, parameters = statements[damage]
+        with candidate.connect(write=True) as db:
+            db.execute(sql, parameters)
+
+    if damage is None:
+        checkpoint.verify_checkpoint_continuation(
+            previous_file, candidate_file, forecast_count=192, activity_count=1
+        )
+        assert candidate.read(old_issue)[1] == source.read(old_issue)[1]
+    else:
+        with pytest.raises(ValueError, match="preserve preceding records"):
+            checkpoint.verify_checkpoint_continuation(
+                previous_file, candidate_file, forecast_count=192, activity_count=1
+            )
 
 
 @pytest.fixture
