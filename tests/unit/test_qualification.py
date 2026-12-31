@@ -221,6 +221,122 @@ def test_groq_access_uses_one_read_only_request_to_the_pinned_model(monkeypatch)
     assert requests.call_args.kwargs["timeout"] == 5
 
 
+@pytest.mark.parametrize(
+    ("content", "status"),
+    [("CONNECTION SUCCESSFUL", "completion_verified"), ("private reply", "unexpected_completion")],
+)
+def test_minimal_completion_posts_once_without_structured_options(monkeypatch, content, status):
+    response = BytesIO(json.dumps({"choices": [{"message": {"content": content}}]}).encode())
+    response.status = 200
+    response.headers = {"x-request-id": "gsk_fixture_credential"}
+    requests = Mock(return_value=response)
+    monkeypatch.setattr(wording, "request_deadline", nullcontext)
+    monkeypatch.setattr(wording, "build_opener", lambda _: SimpleNamespace(open=requests))
+    result = wording.verify_groq_completion("fixture-credential")
+
+    assert result["status"] == status
+    assert result["http_status"] == 200
+    assert result["request_id"] is None
+    assert "private reply" not in repr(result)
+    requests.assert_called_once()
+    (request,) = requests.call_args.args
+    assert request.get_method() == "POST"
+    assert request.full_url == wording.ENDPOINT
+    assert json.loads(request.data) == {
+        "model": wording.MODEL,
+        "messages": [{"role": "user", "content": "Reply with exactly CONNECTION SUCCESSFUL."}],
+        "max_completion_tokens": 128,
+    }
+
+
+def test_probe_stops_on_rejection_and_reports_only_safe_fields(monkeypatch, capsys):
+    failure = HTTPError(
+        wording.ENDPOINT,
+        403,
+        "private HTTP detail",
+        {"Content-Type": "text/html"},
+        BytesIO(b"private error body"),
+    )
+    requests = Mock(side_effect=failure)
+    monkeypatch.setattr(wording, "request_deadline", nullcontext)
+    monkeypatch.setattr(wording, "build_opener", lambda _: SimpleNamespace(open=requests))
+    monkeypatch.setattr("sys.argv", ["wording", "completion"])
+    monkeypatch.setattr(wording, "admit", Mock())
+    monkeypatch.setenv("GROQ_API_KEY", "fixture-credential")
+    monkeypatch.setenv("GROQ_MODEL", wording.MODEL)
+
+    assert wording.main() == 1
+    requests.assert_called_once()
+    output = capsys.readouterr().out
+    assert "private" not in output and "fixture-credential" not in output
+    receipt = json.loads(output)
+    assert (receipt["http_status"], receipt["body_kind"]) == (403, "html")
+
+
+def test_wording_logs_use_only_the_existing_activity_group_and_read_back(monkeypatch):
+    store, reader = Mock(), Mock()
+    remote, saved = store.get_feature_group.return_value, reader.get_feature_group.return_value
+    connect = Mock(side_effect=[store, reader])
+    def insert(frame, **_):
+        saved.read.return_value = frame
+
+    remote.insert.side_effect = insert
+    monkeypatch.setattr(wording, "hosted_feature_store", connect)
+    monkeypatch.setattr(wording, "quiet_sdk_output", lambda **_: nullcontext())
+    records = [
+        {
+            "phase": "alert",
+            "prompt": {"subject": {"severity_already_assessed": 3}},
+            "accepted_response": {"choice": 0},
+            "latency_ms": 100,
+            "status": "accepted",
+        },
+        {
+            "phase": "report",
+            "prompt": {"facts": ["Forecast fact"]},
+            "accepted_response": {"choice": 0, "fact_order": [0]},
+            "latency_ms": 120,
+            "status": "accepted",
+        },
+    ]
+    receipt = wording.log_wording_calls(records, "123")
+
+    assert receipt == {
+        "group": wording.ACTIVITY.name,
+        "version": 1,
+        "sample_keys": 2,
+        "verified_upserts": 1,
+    }
+    remote.insert.assert_called_once()
+    saved.read.assert_called_once()
+    store.get_or_create_feature_group.assert_not_called()
+    store.create_feature_group.assert_not_called()
+    for handle in (store, reader):
+        handle.get_feature_group.assert_called_once_with(name=wording.ACTIVITY.name, version=1)
+    frame = remote.insert.call_args.args[0]
+    assert list(frame["event_id"]) == [
+        "groq-qualification:123:alert",
+        "groq-qualification:123:report",
+    ]
+    assert list(frame["kind"]) == ["llm_call", "llm_call"]
+    assert [json.loads(payload) for payload in frame["payload"]] == [
+        {"model": wording.MODEL, "capture_sha256": wording.CAPTURE_SHA256, **row}
+        for row in records
+    ]
+
+
+def test_wording_logs_refuse_to_create_missing_group(monkeypatch):
+    store = Mock()
+    store.get_feature_group.return_value = None
+    monkeypatch.setattr(wording, "hosted_feature_store", lambda **_: store)
+    monkeypatch.setattr(wording, "quiet_sdk_output", lambda **_: nullcontext())
+
+    with pytest.raises(StoreFailure, match="stage=feature_group_lookup"):
+        wording.log_wording_calls([{"phase": "alert"}], "123")
+    store.get_or_create_feature_group.assert_not_called()
+    store.create_feature_group.assert_not_called()
+
+
 def test_wording_fetch_still_reads_only_the_pinned_capture(monkeypatch, tmp_path):
     destination = tmp_path / "capture.json"
     store = object()

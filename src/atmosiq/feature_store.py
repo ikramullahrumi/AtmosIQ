@@ -632,21 +632,31 @@ def _verify_rows(group, checked, saved, *, exact=False, allow_empty=False):
 
 
 def publish_sample(
-    store, group: Group, rows: list[dict], make_frame, *, fresh_store=None, verify_repeat=False
+    store,
+    group: Group,
+    rows: list[dict],
+    make_frame,
+    *,
+    fresh_store=None,
+    verify_repeat=False,
+    allow_create=True,
 ) -> dict:
     """Verify the exact stored batch after the routine write or explicit replay probe."""
     with _store_stage("schema_validation", group):
         checked = checked_rows(group, rows)
         if not checked:
             raise ValueError(f"empty {group.name} sample")
-    with _store_stage("feature_group_lookup", group):
-        remote = store.get_or_create_feature_group(
-            name=group.name,
-            version=group.version,
-            primary_key=list(group.primary_key),
-            event_time=group.event_time,
-            online_enabled=False,
-        )
+    if allow_create:
+        with _store_stage("feature_group_lookup", group):
+            remote = store.get_or_create_feature_group(
+                name=group.name,
+                version=group.version,
+                primary_key=list(group.primary_key),
+                event_time=group.event_time,
+                online_enabled=False,
+            )
+    else:
+        remote = _lookup_group(store, group)
     with _store_stage("schema_validation", group):
         frame = make_frame(checked, group.columns)
     writes = 2 if verify_repeat else 1
