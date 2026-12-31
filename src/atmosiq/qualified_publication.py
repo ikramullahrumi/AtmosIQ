@@ -14,7 +14,7 @@ from io import BytesIO
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
-from atmosiq.dashboard_feed import verified_snapshot
+from atmosiq.dashboard_feed import HANDOFF_LIMIT, MARKER_LIMIT, verified_snapshot
 from atmosiq.feature_store import (
     CAPTURES,
     FEATURES,
@@ -31,7 +31,7 @@ from atmosiq.feature_store import (
     raw_at_issue,
 )
 from atmosiq.ledger import Ledger
-from atmosiq.ledger_checkpoint import restore_ledger
+from atmosiq.ledger_checkpoint import MAX_CHECKPOINT, restore_ledger, verify_checkpoint_continuation
 from atmosiq.mlops import PUBLIC_FIELDS, key, publication_result, restore_capture, validate_handoff
 from atmosiq.pipeline_store import marker_batches, publication_batches
 from atmosiq.prospective import (
@@ -43,7 +43,7 @@ from atmosiq.prospective import (
     _dataset_metadata,
     _download,
 )
-from atmosiq.publication import canonical, digest, load
+from atmosiq.publication import LIMIT, canonical, digest, load
 from atmosiq.time import HOUR, timestamp, utc_hour, utc_key
 
 SLOT = timestamp("2026-12-30T18:00:00Z")
@@ -66,6 +66,18 @@ SHA256 = re.compile("[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
+class PrecedingPublication:
+    slot: datetime
+    checkpoint_sha: str
+    checkpoint_bytes: int
+    publication_id: str
+
+    @property
+    def folder(self):
+        return f"{PILOT_DATASET}/{key(self.slot, '').rstrip('/')}"
+
+
+@dataclass(frozen=True)
 class PublicationScope:
     slot: datetime
     cutoff: datetime
@@ -75,6 +87,7 @@ class PublicationScope:
     publication_id: str
     objects: dict[str, str]
     methods: dict[str, int]
+    preceding: PrecedingPublication | None = None
 
     @property
     def folder(self):
@@ -118,7 +131,7 @@ def decoded_packet(encoded):
 
 
 def read_scope(value, slot, capture_sha, identity, scope_sha):
-    if digest(value) != scope_sha or set(value) != {
+    required = {
         "slot",
         "cutoff",
         "deadline",
@@ -127,7 +140,8 @@ def read_scope(value, slot, capture_sha, identity, scope_sha):
         "publication_id",
         "objects",
         "methods",
-    }:
+    }
+    if digest(value) != scope_sha or set(value) - {"preceding"} != required:
         raise ValueError("protected scope differs from confirmed manifest")
     captured = timestamp(value["slot"])
     cutoff = timestamp(value["cutoff"])
@@ -153,8 +167,37 @@ def read_scope(value, slot, capture_sha, identity, scope_sha):
         or sum(methods.values()) != 192
     ):
         raise ValueError("protected manifest exceeds the one-slot approval contract")
+    preceding = None
+    if "preceding" in value:
+        prior = value["preceding"]
+        if set(prior) != {"slot", "checkpoint_sha256", "checkpoint_bytes", "publication_id"}:
+            raise ValueError("preceding publication manifest fields differ")
+        earlier = timestamp(prior["slot"])
+        if (
+            prior["slot"] != utc_key(earlier)
+            or earlier != utc_hour(earlier)
+            or earlier >= captured
+            or type(prior["checkpoint_bytes"]) is not int
+            or not 0 < prior["checkpoint_bytes"] <= MAX_CHECKPOINT
+            or any(
+                not isinstance(pin, str) or not SHA256.fullmatch(pin)
+                for pin in (prior["checkpoint_sha256"], prior["publication_id"])
+            )
+        ):
+            raise ValueError("preceding publication identity or checkpoint size differs")
+        preceding = PrecedingPublication(
+            earlier, prior["checkpoint_sha256"], prior["checkpoint_bytes"], prior["publication_id"]
+        )
     return PublicationScope(
-        captured, cutoff, deadline, value["capture_size"], capture_sha, identity, objects, methods
+        captured,
+        cutoff,
+        deadline,
+        value["capture_size"],
+        capture_sha,
+        identity,
+        objects,
+        methods,
+        preceding,
     )
 
 
@@ -188,22 +231,32 @@ def reviewed_objects(encoded, scratch, scope=REVIEWED):
         raise ValueError("reviewed issue health, cutoff, identity or forecast methods differ")
     database = scratch / "ledger.sqlite"
     restore_ledger(database, objects["ledger.sqlite.gz"], slot=scope.slot)
+    verify_issue_in_checkpoint(database, handoff, issue, first=scope.preceding is None)
+    return handoff, objects
+
+
+def verify_issue_in_checkpoint(database, handoff, issue, *, first=False):
     ledger = Ledger(database)
     metadata, forecasts = ledger.read(issue)
     run_id = handoff["result"]["run_id"]
     events = [event for kind in PUBLIC_FIELDS for event in ledger.activities(kind, run_id=run_id)]
-    with ledger.connect() as db:
-        single_issue = db.execute("SELECT count(*) FROM issues").fetchone()[0] == 1
-        no_archive = db.execute("SELECT count(*) FROM forecast_archive").fetchone()[0] == 0
+    state = ledger.load_state(run_id)
+    if first:
+        with ledger.connect() as db:
+            if (
+                db.execute("SELECT count(*) FROM issues").fetchone()[0] != 1
+                or db.execute("SELECT count(*) FROM forecast_archive").fetchone()[0]
+            ):
+                raise ValueError("first publication checkpoint contains unrelated history")
     if (
-        not single_issue
-        or not no_archive
-        or metadata != handoff["metadata"]
+        metadata != handoff["metadata"]
         or forecasts != handoff["forecasts"]
         or events != handoff["activity"]
+        or state is None
+        or state.issue != issue
+        or state.status != handoff["result"]["agent_status"]
     ):
         raise ValueError("reviewed checkpoint and handoff differ")
-    return handoff, objects
 
 
 def pinned_capture(client, scratch, handoff, scope=REVIEWED):
@@ -233,6 +286,7 @@ def first_publication(api, client, scope=REVIEWED):
             item.strip("/") for item in children
         ]:
             raise ValueError("cannot verify complete hosted ledger inventory")
+        previous = []
         for item in children:
             path = PurePosixPath(item.strip("/"))
             if str(path.parent) != PILOT_DATASET:
@@ -245,11 +299,66 @@ def first_publication(api, client, scope=REVIEWED):
                 str(PurePosixPath(name.strip("/")).parent) != str(path) for name in objects
             ):
                 raise ValueError("cannot verify complete slot inventory")
-            if any(PurePosixPath(name).name in OBJECT_NAMES for name in objects):
-                raise ValueError("existing durable history requires a reviewed merged checkpoint")
+            durable = {PurePosixPath(name).name for name in objects} & set(OBJECT_NAMES)
+            if durable:
+                if scope.preceding is None:
+                    raise ValueError(
+                        "existing durable history requires a reviewed merged checkpoint"
+                    )
+                if durable != set(OBJECT_NAMES) or str(path) >= scope.folder:
+                    raise ValueError("partial or newer durable history blocks continuation")
+                previous.append(str(path))
+        if scope.preceding is not None and (
+            not previous or max(previous) != scope.preceding.folder
+        ):
+            raise ValueError(
+                "latest durable checkpoint differs from reviewed preceding publication"
+            )
         for name in (*OBJECT_NAMES, "missed.json"):
             if _dataset_metadata(client, f"{scope.folder}/{name}") is not None:
                 raise ValueError("same-slot publication or attempt evidence already exists")
+
+
+def verify_preceding_publication(client, scratch, scope, handoff):
+    if scope.preceding is None:
+        return
+    prior = scope.preceding
+    bounds = {
+        "ledger.sqlite.gz": prior.checkpoint_bytes,
+        "handoff.json": HANDOFF_LIMIT,
+        "complete.json": MARKER_LIMIT,
+        "public.json": LIMIT,
+    }
+    previous = {}
+    for name, limit in bounds.items():
+        check_clock(scope)
+        remote = f"{prior.folder}/{name}"
+        metadata = _dataset_metadata(client, remote)
+        if metadata is None:
+            raise ValueError("preceding publication is missing a durable object")
+        previous[name] = _download(client, remote, metadata, limit=limit)
+    checkpoint = previous["ledger.sqlite.gz"]
+    if (
+        len(checkpoint) != prior.checkpoint_bytes
+        or sha256(checkpoint).hexdigest() != prior.checkpoint_sha
+    ):
+        raise ValueError("preceding checkpoint differs from the reviewed digest")
+    verified_snapshot(
+        prior.slot, previous["handoff.json"], previous["complete.json"], previous["public.json"]
+    )
+    preceding_handoff = json.loads(previous["handoff.json"])
+    if preceding_handoff["publication_id"] != prior.publication_id:
+        raise ValueError("preceding handoff identity differs from the approved scope")
+    database = scratch / "preceding.sqlite"
+    restore_ledger(database, checkpoint, slot=prior.slot)
+    preceding_issue = validate_handoff(preceding_handoff, prior.slot)
+    verify_issue_in_checkpoint(database, preceding_handoff, preceding_issue)
+    verify_checkpoint_continuation(
+        database,
+        scratch / "ledger.sqlite",
+        forecast_count=len(handoff["forecasts"]),
+        activity_count=len(handoff["activity"]),
+    )
 
 
 def read_slot(remote, group, rows, scope, *, allow_empty):
@@ -336,6 +445,8 @@ def publish(encoded, scratch, scope=REVIEWED):
         handoff, objects = reviewed_objects(encoded, scratch, scope)
     api, client = _connect()
     first_publication(api, client, scope)
+    with _store_stage("preceding_publication_verification"):
+        verify_preceding_publication(client, scratch, scope, handoff)
     with _store_stage("pinned_capture_verification"):
         features = pinned_capture(client, scratch, handoff, scope)
     with _store_stage("publication_row_preflight"):

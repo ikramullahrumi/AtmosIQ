@@ -1,14 +1,17 @@
 import json
 from datetime import timedelta
+from hashlib import sha256
 
 import pytest
 from test_operational import HOUR_UTC, clock_after, fixture_fetch
 
+from atmosiq import qualified_publication as writer
 from atmosiq.dashboard_data import live_snapshot
 from atmosiq.dashboard_feed import verified_snapshot
 from atmosiq.feature_store import CAPTURES, checked_rows, raw_at_issue
 from atmosiq.ingestion import operational
 from atmosiq.ledger import Ledger
+from atmosiq.ledger_checkpoint import restore_ledger
 from atmosiq.mlops import key, pipeline, publish
 from atmosiq.pipeline_store import publish_issue, publish_markers, recover
 from atmosiq.publication import UNITS, canonical, digest, load
@@ -66,6 +69,53 @@ def collector(monkeypatch):
 
 def outcome(work):
     return json.loads((work / "outcome.json").read_bytes())
+
+
+def test_reviewed_two_slot_continuation_preserves_durable_publication(
+    tmp_path, collector, monkeypatch
+):
+    store = Store()
+    first, second = HOUR_UTC, HOUR_UTC + timedelta(hours=1)
+    old = pipeline(
+        store,
+        tmp_path / "old",
+        first,
+        now=first + timedelta(minutes=2),
+        collect=collector,
+        fallback=UNITS,
+    )
+    new = pipeline(
+        store,
+        tmp_path / "new",
+        second,
+        now=second + timedelta(minutes=2),
+        collect=collector,
+        fallback=UNITS,
+    )
+    assert old["publication"] == new["publication"] == "verified"
+    previous = store.files[key(first, "ledger.sqlite.gz")]
+    candidate = store.files[key(second, "ledger.sqlite.gz")]
+    restore_ledger(tmp_path / "ledger.sqlite", candidate, slot=second)
+    next_handoff = json.loads(store.files[key(second, "handoff.json")])
+    scope = writer.PublicationScope(
+        second,
+        timestamp(new["cutoff"]),
+        second + timedelta(hours=2),
+        1,
+        "a" * 64,
+        new["publication_id"],
+        {},
+        {},
+        writer.PrecedingPublication(
+            first, sha256(previous).hexdigest(), len(previous), old["publication_id"]
+        ),
+    )
+    monkeypatch.setattr(writer, "now", lambda: second + timedelta(minutes=3))
+    remote = {f"{writer.PILOT_DATASET}/{name}": data for name, data in store.files.items()}
+    monkeypatch.setattr(writer, "_dataset_metadata", lambda _, path: {"size": len(remote[path])})
+    monkeypatch.setattr(writer, "_download", lambda _, path, _metadata, *, limit: remote[path])
+    writer.verify_preceding_publication(object(), tmp_path, scope, next_handoff)
+    assert remote[f"{scope.preceding.folder}/ledger.sqlite.gz"] == previous
 
 
 def test_verified_hour_duplicate_recovery_and_public_readback(tmp_path, collector, monkeypatch):

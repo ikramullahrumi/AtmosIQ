@@ -153,6 +153,40 @@ def test_fresh_publication_scope_rejects_expanded_approval(field, value):
         writer.read_scope(manifest, manifest["slot"], "a" * 64, "b" * 64, digest(manifest))
 
 
+@pytest.mark.parametrize("damage", [None, "previous_partial", "latest_changed", "newer_slot"])
+def test_continuation_inventory_requires_exact_preceding_publication(monkeypatch, damage):
+    writer = qualified_publication
+    manifest = fresh_scope_manifest()
+    manifest["preceding"] = {
+        "slot": "2026-12-31T02:00:00Z",
+        "checkpoint_sha256": "d" * 64,
+        "checkpoint_bytes": 10_000,
+        "publication_id": "e" * 64,
+    }
+    scope = writer.read_scope(manifest, manifest["slot"], "a" * 64, "b" * 64, digest(manifest))
+    monkeypatch.setattr(writer, "now", lambda: timestamp("2026-12-31T05:00:00Z"))
+    previous = scope.preceding.folder
+    root = prospective.PILOT_DATASET
+    listings = {
+        root: [scope.folder, previous],
+        previous: [f"{previous}/{name}" for name in writer.OBJECT_NAMES],
+    }
+    if damage == "previous_partial":
+        listings[previous].remove(f"{previous}/complete.json")
+    if damage in {"latest_changed", "newer_slot"}:
+        slot = "20261231T03Z" if damage == "latest_changed" else "20261231T05Z"
+        new = f"{root}/{slot}"
+        listings[root].append(new)
+        listings[new] = [f"{new}/{name}" for name in writer.OBJECT_NAMES]
+    monkeypatch.setattr(writer, "_dataset_metadata", lambda *_: None)
+    api = SimpleNamespace(list=lambda name, *, limit: listings[name][:limit])
+    if damage is None:
+        writer.first_publication(api, object(), scope)
+    else:
+        with pytest.raises(feature_store.StoreFailure, match="retention_preflight"):
+            writer.first_publication(api, object(), scope)
+
+
 def test_fresh_publication_has_its_own_protected_entrypoint(monkeypatch, capsys):
     writer = qualified_publication
     manifest = fresh_scope_manifest()
