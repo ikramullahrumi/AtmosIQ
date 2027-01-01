@@ -48,6 +48,7 @@ from atmosiq.time import timestamp
 MODEL = "openai/gpt-oss-20b"
 ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 MODEL_METADATA_ENDPOINT = "https://api.groq.com/openai/v1/models/"
+GROQ_USER_AGENT = "AtmosIQ/1.0 (Python-urllib/3.13)"
 TIMEOUT = 5
 MAX_RESPONSE = 16_384
 MAX_ERROR = 4_096
@@ -152,7 +153,11 @@ def credential_equivalence(key):
 def verify_groq_model_access(key):
     request = Request(
         MODEL_METADATA_ENDPOINT + quote(MODEL, safe=""),
-        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Accept": "application/json",
+            "User-Agent": GROQ_USER_AGENT,
+        },
         method="GET",
     )
     with request_deadline():
@@ -178,7 +183,12 @@ def _complete(payload, key, *, probe=False):
     request = Request(
         ENDPOINT,
         data=json.dumps(payload).encode(),
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": GROQ_USER_AGENT,
+        },
     )
     with request_deadline():
         try:
