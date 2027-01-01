@@ -1,8 +1,11 @@
 import base64
+import gzip
 import json
 import logging
+import lzma
+import sqlite3
 import sys
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -153,6 +156,189 @@ def test_fresh_publication_scope_rejects_expanded_approval(field, value):
         writer.read_scope(manifest, manifest["slot"], "a" * 64, "b" * 64, digest(manifest))
 
 
+def private_packet_fixture(*, preceding=True, different_scope=False, expanded_size=340_000):
+    manifest = fresh_scope_manifest()
+    if preceding:
+        manifest["preceding"] = {
+            "slot": "2026-12-31T03:00:00Z",
+            "checkpoint_sha256": "d" * 64,
+            "checkpoint_bytes": 10_000,
+            "publication_id": "e" * 64,
+        }
+    packet = {
+        "scope": manifest if not different_scope else {**manifest, "capture_size": 1},
+        "handoff": {"fixture_payload": "x" * expanded_size},
+    }
+    raw = gzip.compress(canonical(packet), mtime=0)
+    sha = sha256(raw).hexdigest()
+    reference = {
+        "scope": manifest,
+        "packet_sha256": sha,
+        "packet_bytes": len(raw),
+        "checkpoint_bytes": 10_000,
+    }
+    args = (
+        manifest["slot"],
+        manifest["capture_sha256"],
+        manifest["publication_id"],
+        digest(manifest),
+    )
+    return raw, packet, reference, args
+
+
+def test_private_continuation_requires_an_exact_dispatch_binding():
+    writer = qualified_publication
+    _, _, ref, args = private_packet_fixture()
+    with pytest.raises(ValueError, match="approved payload"):
+        writer.read_packet_reference(canonical(ref), "f" * 64, *args)
+    with pytest.raises(ValueError, match="approved payload"):
+        writer.read_packet_reference(
+            canonical({**ref, "packet_bytes": 512 * 1024 + 1}), ref["packet_sha256"], *args
+        )
+    _, _, first, args = private_packet_fixture(preceding=False)
+    with pytest.raises(ValueError, match="preceding publication"):
+        writer.read_packet_reference(canonical(first), first["packet_sha256"], *args)
+
+
+@pytest.mark.parametrize("failure", [None, "absent", "size", "checksum", "scope", "expanded"])
+def test_private_continuation_download_is_bounded_and_pinned(monkeypatch, failure):
+    writer = qualified_publication
+    raw, packet, ref, args = private_packet_fixture(
+        different_scope=failure == "scope",
+        expanded_size=2 * 1024 * 1024 if failure == "expanded" else 340_000,
+    )
+    scope, bound = writer.read_packet_reference(canonical(ref), ref["packet_sha256"], *args)
+    monkeypatch.setattr(writer, "now", lambda: timestamp("2026-12-31T05:00:00Z"))
+    calls = []
+
+    def metadata(_client, name):
+        assert name == f"{scope.folder}/reviewed-{ref['packet_sha256']}.json.gz"
+        return (
+            None
+            if failure == "absent"
+            else {"attributes": {"size": len(raw) + (failure == "size")}}
+        )
+
+    def read(_client, name, _metadata, *, limit):
+        assert limit == len(raw)
+        calls.append(name)
+        return b"x" * len(raw) if failure == "checksum" else raw
+
+    monkeypatch.setattr(writer, "_dataset_metadata", metadata)
+    monkeypatch.setattr(writer, "_download", read)
+    if failure is None:
+        assert writer.download_reviewed_packet(object(), scope, bound) == packet
+    else:
+        with pytest.raises(ValueError, match="size|checksum|scope|expanded"):
+            writer.download_reviewed_packet(object(), scope, bound)
+    assert len(calls) == int(failure not in {"absent", "size"})
+
+
+def test_private_continuation_rejects_invalid_payload_before_publication(monkeypatch, tmp_path):
+    writer = qualified_publication
+    _, _, ref, args = private_packet_fixture()
+    scope, bound = writer.read_packet_reference(canonical(ref), ref["packet_sha256"], *args)
+    monkeypatch.setattr(writer, "now", lambda: scope.latest_start)
+    monkeypatch.setattr(
+        writer, "_connect", lambda: pytest.fail("expired request attempted network")
+    )
+    with pytest.raises(ValueError, match="window"):
+        writer.publish_private_packet(tmp_path, scope, bound)
+    monkeypatch.setattr(writer, "now", lambda: scope.cutoff)
+    monkeypatch.setattr(writer, "_connect", lambda: (None, None))
+    monkeypatch.setattr(writer, "_dataset_metadata", lambda *_: {"attributes": {"size": 1}})
+    monkeypatch.setattr(
+        writer, "publish_verified_objects", lambda *_: pytest.fail("unexpected publication")
+    )
+    with pytest.raises(feature_store.StoreFailure, match="reviewed_private_payload_readback"):
+        writer.publish_private_packet(tmp_path, scope, bound)
+
+
+def test_split_private_checkpoint_bad_digest_stops_before_feature_or_durable_writes(
+    monkeypatch,
+    tmp_path,
+):
+    writer = qualified_publication
+    _, packet, ref, args = private_packet_fixture()
+    scope, bound = writer.read_packet_reference(canonical(ref), ref["packet_sha256"], *args)
+    monkeypatch.setattr(writer, "now", lambda: scope.cutoff)
+    monkeypatch.setattr(writer, "_connect", lambda: (None, None))
+    monkeypatch.setattr(writer, "download_reviewed_packet", lambda *_: packet)
+    monkeypatch.setattr(writer, "_dataset_metadata", lambda *_: {"attributes": {"size": 10_000}})
+    seen = []
+
+    def read(_client, name, _metadata, *, limit):
+        seen.append((name, limit))
+        return b"bad!" * 2500
+
+    monkeypatch.setattr(writer, "_download", read)
+    monkeypatch.setattr(
+        writer, "publish_verified_objects", lambda *_: pytest.fail("unexpected writes")
+    )
+    with pytest.raises(feature_store.StoreFailure, match="reviewed_private_payload_readback"):
+        writer.publish_private_packet(tmp_path, scope, bound)
+    assert seen == [(writer.private_checkpoint_path(scope), 10_000)]
+
+
+@pytest.mark.parametrize("tampered", [False, True])
+def test_private_xz_checkpoint_binds_transport_and_canonical_bytes(monkeypatch, tmp_path, tampered):
+    writer = qualified_publication
+    database = tmp_path / "fixture.sqlite"
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("CREATE TABLE fixture (key INTEGER PRIMARY KEY)")
+    sqlite_bytes = database.read_bytes()
+    canonical_checkpoint = gzip.compress(sqlite_bytes, mtime=0)
+    transport = lzma.compress(sqlite_bytes)
+    _, _, initial, _ = private_packet_fixture()
+    manifest = initial["scope"]
+    manifest["objects"]["ledger.sqlite.gz"] = sha256(canonical_checkpoint).hexdigest()
+    manifest["checkpoint_xz"] = {"bytes": len(transport), "sha256": sha256(transport).hexdigest()}
+    binding = (
+        manifest["slot"],
+        manifest["capture_sha256"],
+        manifest["publication_id"],
+        digest(manifest),
+    )
+    with pytest.raises(ValueError, match="confirmed manifest"):
+        writer.read_scope(manifest, *binding)
+    packet, reference = writer.private_packet_bytes(manifest, {}, transport)
+    scope, reference = writer.read_packet_reference(
+        canonical(reference), reference["packet_sha256"], *binding
+    )
+    verified = []
+    writes = []
+    monkeypatch.setattr(writer, "now", lambda: scope.cutoff)
+    monkeypatch.setattr(writer, "_connect", lambda: (None, object()))
+    monkeypatch.setattr(
+        writer, "_dataset_metadata", lambda *_: {"attributes": {"size": len(transport)}}
+    )
+
+    def download(_client, name, _meta, *, limit):
+        assert name == writer.private_checkpoint_path(scope) and name.endswith(".sqlite.xz")
+        assert limit == len(transport)
+        return b"!" + transport[1:] if tampered else transport
+
+    def validate(_packet, _scratch, _scope, *, checkpoint):
+        assert _packet == json.loads(gzip.decompress(packet))
+        assert checkpoint == canonical_checkpoint
+        verified.append(checkpoint)
+        return {}, {}
+
+    monkeypatch.setattr(
+        writer, "download_reviewed_packet", lambda *_: json.loads(gzip.decompress(packet))
+    )
+    monkeypatch.setattr(writer, "_download", download)
+    monkeypatch.setattr(writer, "validate_reviewed_objects", validate)
+    monkeypatch.setattr(writer, "publish_verified_objects", lambda *_: writes.append("publish"))
+    if tampered:
+        with pytest.raises(feature_store.StoreFailure, match="reviewed_private_payload_readback"):
+            writer.publish_private_packet(tmp_path, scope, reference)
+        assert not verified and not writes
+    else:
+        writer.publish_private_packet(tmp_path, scope, reference)
+        assert verified == [canonical_checkpoint] and writes == ["publish"]
+
+
 @pytest.mark.parametrize("damage", [None, "previous_partial", "latest_changed", "newer_slot"])
 def test_continuation_inventory_requires_exact_preceding_publication(monkeypatch, damage):
     writer = qualified_publication
@@ -179,12 +365,34 @@ def test_continuation_inventory_requires_exact_preceding_publication(monkeypatch
         listings[root].append(new)
         listings[new] = [f"{new}/{name}" for name in writer.OBJECT_NAMES]
     monkeypatch.setattr(writer, "_dataset_metadata", lambda *_: None)
-    api = SimpleNamespace(list=lambda name, *, limit: listings[name][:limit])
+    api = SimpleNamespace(
+        list=lambda name, *, limit, offset=0: listings[name][offset : offset + limit]
+    )
     if damage is None:
         writer.first_publication(api, object(), scope)
     else:
         with pytest.raises(feature_store.StoreFailure, match="retention_preflight"):
             writer.first_publication(api, object(), scope)
+
+
+def test_continuation_paginates_a_week_without_skipping_inventory(monkeypatch):
+    writer = qualified_publication
+    _, _, ref, args = private_packet_fixture()
+    scope, _ = writer.read_packet_reference(canonical(ref), ref["packet_sha256"], *args)
+    monkeypatch.setattr(writer, "now", lambda: scope.cutoff)
+    names = [f"{prospective.PILOT_DATASET}/slot-{index}" for index in range(168)]
+    pages = []
+
+    def listing(path, *, offset, limit):
+        assert path == prospective.PILOT_DATASET
+        pages.append(offset)
+        return names[offset : offset + limit]
+
+    assert writer.continuation_inventory(SimpleNamespace(list=listing), scope) == names
+    assert pages == [0, 64, 128]
+    duplicate = SimpleNamespace(list=lambda *_, **__: names[:64])
+    with pytest.raises(ValueError, match="changed during pagination"):
+        writer.continuation_inventory(duplicate, scope)
 
 
 def test_fresh_publication_has_its_own_protected_entrypoint(monkeypatch, capsys):

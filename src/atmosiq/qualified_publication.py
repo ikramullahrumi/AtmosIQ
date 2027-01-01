@@ -4,6 +4,7 @@ import argparse
 import base64
 import gzip
 import json
+import lzma
 import os
 import re
 from collections import Counter
@@ -30,8 +31,14 @@ from atmosiq.feature_store import (
     quiet_sdk_output,
     raw_at_issue,
 )
+from atmosiq.forecast import time_key
 from atmosiq.ledger import Ledger
-from atmosiq.ledger_checkpoint import MAX_CHECKPOINT, restore_ledger, verify_checkpoint_continuation
+from atmosiq.ledger_checkpoint import (
+    MAX_CHECKPOINT,
+    MAX_LEDGER,
+    restore_ledger,
+    verify_checkpoint_continuation,
+)
 from atmosiq.mlops import PUBLIC_FIELDS, key, publication_result, restore_capture, validate_handoff
 from atmosiq.pipeline_store import marker_batches, publication_batches
 from atmosiq.prospective import (
@@ -61,8 +68,13 @@ OBJECT_SHA = {
 }
 FOLDER = f"{PILOT_DATASET}/{key(SLOT, '')}".rstrip("/")
 HISTORY_LIMIT = 64
+CONTINUATION_INVENTORY_LIMIT = 256
 OBJECT_NAMES = tuple(OBJECT_SHA)
 SHA256 = re.compile("[0-9a-f]{64}")
+PRIVATE_PACKET_LIMIT = 512 * 1024
+PRIVATE_PACKET_EXPANDED_LIMIT = 2 * 1024 * 1024
+PRIVATE_LEDGER_LIMIT = 2 * 1024 * 1024
+PRIVATE_REFERENCE_LIMIT = 4096
 
 
 @dataclass(frozen=True)
@@ -88,6 +100,7 @@ class PublicationScope:
     objects: dict[str, str]
     methods: dict[str, int]
     preceding: PrecedingPublication | None = None
+    checkpoint_xz: dict | None = None
 
     @property
     def folder(self):
@@ -130,7 +143,111 @@ def decoded_packet(encoded):
     return json.loads(packet)
 
 
-def read_scope(value, slot, capture_sha, identity, scope_sha):
+def read_packet_reference(secret, packet_sha, slot, capture_sha, identity, scope_sha):
+    if not 0 < len(secret) <= PRIVATE_REFERENCE_LIMIT or not SHA256.fullmatch(packet_sha):
+        raise ValueError("private publication reference is missing or invalid")
+    reference = json.loads(secret)
+    if (
+        not isinstance(reference, dict)
+        or reference.keys() != {"scope", "packet_sha256", "packet_bytes", "checkpoint_bytes"}
+        or reference["packet_sha256"] != packet_sha
+        or type(reference["packet_bytes"]) is not int
+        or not 0 < reference["packet_bytes"] <= PRIVATE_PACKET_LIMIT
+        or type(reference["checkpoint_bytes"]) is not int
+        or not 0 < reference["checkpoint_bytes"] <= PRIVATE_LEDGER_LIMIT
+    ):
+        raise ValueError("private publication reference differs from the approved payload")
+    scope = read_scope(reference["scope"], slot, capture_sha, identity, scope_sha, private=True)
+    if scope.preceding is None:
+        raise ValueError("a private payload requires a reviewed preceding publication")
+    if scope.checkpoint_xz and scope.checkpoint_xz["bytes"] != reference["checkpoint_bytes"]:
+        raise ValueError("private checkpoint size differs from the reviewed XZ object")
+    return scope, reference
+
+
+def private_packet_bytes(scope, handoff, checkpoint):
+    """Prepare the immutable bytes and small authorization reference for a successor."""
+    if "preceding" not in scope:
+        raise ValueError("a private payload requires a reviewed preceding publication")
+    if not 0 < len(checkpoint) <= PRIVATE_LEDGER_LIMIT:
+        raise ValueError("private checkpoint exceeds the reviewed transport limit")
+    if "checkpoint_xz" in scope:
+        expected = {"sha256": sha256(checkpoint).hexdigest(), "bytes": len(checkpoint)}
+        if scope["checkpoint_xz"] != expected:
+            raise ValueError("private XZ checkpoint differs from the reviewed object")
+    elif sha256(checkpoint).hexdigest() != scope["objects"]["ledger.sqlite.gz"]:
+        raise ValueError("private checkpoint differs from the reviewed digest")
+    content = canonical({"scope": scope, "handoff": handoff})
+    if len(content) > PRIVATE_PACKET_EXPANDED_LIMIT:
+        raise ValueError("private publication payload exceeds the expanded limit")
+    raw = gzip.compress(content, mtime=0)
+    if len(raw) > PRIVATE_PACKET_LIMIT:
+        raise ValueError("private publication payload exceeds the transport limit")
+    return raw, {
+        "scope": scope,
+        "packet_sha256": sha256(raw).hexdigest(),
+        "packet_bytes": len(raw),
+        "checkpoint_bytes": len(checkpoint),
+    }
+
+
+def read_private_object(client, path, size, expected_sha):
+    metadata = _dataset_metadata(client, path)
+    if metadata is None or int(metadata["attributes"]["size"]) != size:
+        raise ValueError("reviewed private publication object is missing or the size differs")
+    raw = _download(client, path, metadata, limit=size)
+    if len(raw) != size or sha256(raw).hexdigest() != expected_sha:
+        raise ValueError("reviewed private publication object checksum differs")
+    return raw
+
+
+def download_reviewed_packet(client, scope, reference):
+    """Retrieve one immutable private object, bound to the protected dispatch and scope."""
+    check_clock(scope, starting=True)
+    sha = reference["packet_sha256"]
+    size = reference["packet_bytes"]
+    path = f"{scope.folder}/reviewed-{sha}.json.gz"
+    raw = read_private_object(client, path, size, sha)
+    with gzip.GzipFile(fileobj=BytesIO(raw)) as compressed:
+        content = compressed.read(PRIVATE_PACKET_EXPANDED_LIMIT + 1)
+    if len(content) > PRIVATE_PACKET_EXPANDED_LIMIT:
+        raise ValueError("private publication payload exceeds the expanded limit")
+    packet = json.loads(content)
+    if (
+        not isinstance(packet, dict)
+        or canonical(packet) != content
+        or packet.get("scope") != reference["scope"]
+    ):
+        raise ValueError("private publication payload differs from the protected scope")
+    return packet
+
+
+def private_checkpoint_path(scope):
+    if scope.checkpoint_xz is not None:
+        return f"{scope.folder}/reviewed-ledger-{scope.checkpoint_xz['sha256']}.sqlite.xz"
+    return f"{scope.folder}/reviewed-ledger-{scope.objects['ledger.sqlite.gz']}.sqlite.gz"
+
+
+def restore_checkpoint_transport(data, expected_sha):
+    """Reproduce the exact reviewed gzip checkpoint from a bounded XZ SQLite object."""
+    if not 0 < len(data) <= PRIVATE_LEDGER_LIMIT:
+        raise ValueError("private XZ checkpoint exceeds the reviewed transport limit")
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=24 * 1024 * 1024)
+    raw = decoder.decompress(data, max_length=MAX_LEDGER + 1)
+    if (
+        len(raw) > MAX_LEDGER
+        or not raw.startswith(b"SQLite format 3\0")
+        or not decoder.eof
+        or decoder.unused_data
+    ):
+        raise ValueError("private XZ checkpoint is oversized or has an invalid SQLite payload")
+    canonical_gzip = gzip.compress(raw, mtime=0)
+    if len(canonical_gzip) > MAX_CHECKPOINT or sha256(canonical_gzip).hexdigest() != expected_sha:
+        raise ValueError("reconstructed checkpoint differs from the approved gzip digest")
+    return canonical_gzip
+
+
+def read_scope(value, slot, capture_sha, identity, scope_sha, *, private=False):
     required = {
         "slot",
         "cutoff",
@@ -141,12 +258,27 @@ def read_scope(value, slot, capture_sha, identity, scope_sha):
         "objects",
         "methods",
     }
-    if digest(value) != scope_sha or set(value) - {"preceding"} != required:
+    optional = {"preceding", "checkpoint_xz"} if private else {"preceding"}
+    if (
+        not isinstance(value, dict)
+        or digest(value) != scope_sha
+        or set(value) - optional != required
+    ):
         raise ValueError("protected scope differs from confirmed manifest")
     captured = timestamp(value["slot"])
     cutoff = timestamp(value["cutoff"])
     deadline = timestamp(value["deadline"])
     objects, methods = value["objects"], value["methods"]
+    checkpoint_xz = value.get("checkpoint_xz")
+    if "checkpoint_xz" in value and (
+        not isinstance(checkpoint_xz, dict)
+        or checkpoint_xz.keys() != {"bytes", "sha256"}
+        or type(checkpoint_xz["bytes"]) is not int
+        or not 0 < checkpoint_xz["bytes"] <= PRIVATE_LEDGER_LIMIT
+        or not isinstance(checkpoint_xz["sha256"], str)
+        or not SHA256.fullmatch(checkpoint_xz["sha256"])
+    ):
+        raise ValueError("invalid reviewed XZ checkpoint object")
     if (
         value["slot"] != slot
         or utc_key(captured) != slot
@@ -198,18 +330,28 @@ def read_scope(value, slot, capture_sha, identity, scope_sha):
         objects,
         methods,
         preceding,
+        checkpoint_xz,
     )
 
 
 def reviewed_objects(encoded, scratch, scope=REVIEWED):
-    value = decoded_packet(encoded)
-    fields = {"handoff", "checkpoint"} if scope is REVIEWED else {"handoff", "checkpoint", "scope"}
+    return validate_reviewed_objects(decoded_packet(encoded), scratch, scope)
+
+
+def validate_reviewed_objects(value, scratch, scope, *, checkpoint=None):
+    fields = {"handoff"} if scope is REVIEWED else {"handoff", "scope"}
+    if checkpoint is None:
+        fields.add("checkpoint")
     if set(value) != fields:
         raise ValueError("reviewed private package schema differs")
     handoff = value["handoff"]
     issue = validate_handoff(handoff, scope.slot)
     objects = {
-        "ledger.sqlite.gz": base64.b64decode(value["checkpoint"], validate=True),
+        "ledger.sqlite.gz": (
+            base64.b64decode(value["checkpoint"], validate=True)
+            if checkpoint is None
+            else checkpoint
+        ),
         "handoff.json": canonical(handoff),
         "public.json": canonical(handoff["public"]),
         "complete.json": canonical(publication_result(handoff)),
@@ -279,10 +421,29 @@ def pinned_capture(client, scratch, handoff, scope=REVIEWED):
     return [(CAPTURES, raw_at_issue(marker, include_horizons=True)), (FEATURES, [feature])]
 
 
-def first_publication(api, client, scope=REVIEWED):
+def continuation_inventory(api, scope):
+    children = []
+    while len(children) <= CONTINUATION_INVENTORY_LIMIT:
+        check_clock(scope)
+        page = api.list(PILOT_DATASET, offset=len(children), limit=HISTORY_LIMIT)
+        if len(page) > HISTORY_LIMIT or len(set(page)) != len(page) or set(children) & set(page):
+            raise ValueError("hosted ledger inventory changed during pagination")
+        children.extend(page)
+        if len(page) < HISTORY_LIMIT:
+            break
+    if len(children) > CONTINUATION_INVENTORY_LIMIT:
+        raise ValueError("hosted ledger inventory exceeds the reviewed continuation bound")
+    return children
+
+
+def first_publication(api, client, scope=REVIEWED, verified_history=()):
     with _store_stage("retention_preflight"):
-        children = api.list(PILOT_DATASET, limit=HISTORY_LIMIT + 1)
-        if len(children) > HISTORY_LIMIT or scope.folder not in [
+        children = (
+            api.list(PILOT_DATASET, limit=HISTORY_LIMIT + 1)
+            if scope.preceding is None
+            else continuation_inventory(api, scope)
+        )
+        if (scope.preceding is None and len(children) > HISTORY_LIMIT) or scope.folder not in [
             item.strip("/") for item in children
         ]:
             raise ValueError("cannot verify complete hosted ledger inventory")
@@ -291,7 +452,11 @@ def first_publication(api, client, scope=REVIEWED):
             path = PurePosixPath(item.strip("/"))
             if str(path.parent) != PILOT_DATASET:
                 raise ValueError("unexpected hosted inventory path")
-            if str(path) == scope.folder or not re.fullmatch(r"[0-9]{8}T[0-9]{2}Z", path.name):
+            if (
+                str(path) == scope.folder
+                or str(path) in verified_history
+                or not re.fullmatch(r"[0-9]{8}T[0-9]{2}Z", path.name)
+            ):
                 continue
             check_clock(scope)
             objects = api.list(str(path), limit=13)
@@ -359,6 +524,16 @@ def verify_preceding_publication(client, scratch, scope, handoff):
         forecast_count=len(handoff["forecasts"]),
         activity_count=len(handoff["activity"]),
     )
+    # A verified completion and its retained ledger establish the prior published slots.
+    # Still inspect the immediate predecessor and any folder outside that verified history.
+    with Ledger(database).connect() as ledger:
+        return {
+            f"{PILOT_DATASET}/{key(timestamp(row['issue']), '').rstrip('/')}"
+            for row in ledger.execute(
+                "SELECT issue FROM issues WHERE state = 'completed' AND location = ? AND issue < ?",
+                (preceding_issue.location, time_key(prior.slot)),
+            )
+        }
 
 
 def read_slot(remote, group, rows, scope, *, allow_empty):
@@ -443,10 +618,14 @@ def publish(encoded, scratch, scope=REVIEWED):
     with _store_stage("reviewed_publication_identity"):
         check_clock(scope, starting=True)
         handoff, objects = reviewed_objects(encoded, scratch, scope)
+    return publish_verified_objects(scratch, scope, handoff, objects)
+
+
+def publish_verified_objects(scratch, scope, handoff, objects):
     api, client = _connect()
-    first_publication(api, client, scope)
     with _store_stage("preceding_publication_verification"):
-        verify_preceding_publication(client, scratch, scope, handoff)
+        verified_history = verify_preceding_publication(client, scratch, scope, handoff)
+    first_publication(api, client, scope, verified_history or ())
     with _store_stage("pinned_capture_verification"):
         features = pinned_capture(client, scratch, handoff, scope)
     with _store_stage("publication_row_preflight"):
@@ -469,6 +648,28 @@ def publish(encoded, scratch, scope=REVIEWED):
     }
 
 
+def publish_private_packet(scratch, scope, reference):
+    check_clock(scope, starting=True)
+    with _store_stage("reviewed_private_payload_readback"):
+        _, client = _connect()
+        packet = download_reviewed_packet(client, scope, reference)
+        check_clock(scope, starting=True)
+        checkpoint = read_private_object(
+            client,
+            private_checkpoint_path(scope),
+            reference["checkpoint_bytes"],
+            scope.checkpoint_xz["sha256"]
+            if scope.checkpoint_xz is not None
+            else scope.objects["ledger.sqlite.gz"],
+        )
+        if scope.checkpoint_xz is not None:
+            checkpoint = restore_checkpoint_transport(checkpoint, scope.objects["ledger.sqlite.gz"])
+    with _store_stage("reviewed_publication_identity"):
+        handoff, objects = validate_reviewed_objects(packet, scratch, scope, checkpoint=checkpoint)
+        check_clock(scope, starting=True)
+    return publish_verified_objects(scratch, scope, handoff, objects)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fresh-scope", action="store_true")
@@ -486,25 +687,34 @@ def main(argv=None):
         slot = os.getenv("PUBLISH_SLOT", "")
         identity = os.getenv("PUBLISH_CONFIRMATION", "")
         encoded = os.environ.pop("ATMOSIQ_REVIEWED_PUBLICATION", "")
+        packet_sha = os.getenv("PUBLISH_PACKET_SHA256", "")
+        reference = None
         if args.fresh_scope:
             workflow = (
                 "ikramullahrumi/AtmosIQ/.github/workflows/publish-fresh-issue.yml@refs/heads/main"
             )
             if os.getenv("GITHUB_WORKFLOW_REF") != workflow:
                 raise ValueError("fresh scope requires the dedicated protected workflow")
-            scope = read_scope(
-                decoded_packet(encoded)["scope"],
+            binding = (
                 slot,
                 os.getenv("PUBLISH_CAPTURE_SHA256", ""),
                 identity,
                 os.getenv("PUBLISH_SCOPE_SHA256", ""),
             )
+            if packet_sha:
+                scope, reference = read_packet_reference(encoded, packet_sha, *binding)
+            else:
+                scope = read_scope(decoded_packet(encoded)["scope"], *binding)
         else:
-            if identity != REVIEWED.publication_id or slot != utc_key(REVIEWED.slot):
+            if packet_sha or identity != REVIEWED.publication_id or slot != utc_key(REVIEWED.slot):
                 raise ValueError("publication guard rejected the pinned issue")
             scope = REVIEWED
         with quiet_sdk_output(close_connection=True), TemporaryDirectory() as work:
-            result = publish(encoded, Path(work), scope)
+            scratch = Path(work)
+            if reference is None:
+                result = publish(encoded, scratch, scope)
+            else:
+                result = publish_private_packet(scratch, scope, reference)
     except Exception as error:
         raise SystemExit(f"Protected publication failed {exception_context(error)}") from None
     print(json.dumps(result, sort_keys=True))
