@@ -5,9 +5,11 @@ import base64
 import json
 import os
 import subprocess
+from dataclasses import asdict
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from atmosiq.domain import CITY
 from atmosiq.feature_store import feature_record
@@ -219,7 +221,8 @@ class Worker:
             command,
             *map(str, args),
         ]
-        for _ in range(2):
+        single_attempt = command == "operational-registry"
+        for _ in range(1 if single_attempt else 2):
             try:
                 result = subprocess.run(cmd, capture_output=True, check=False, timeout=180)
             except subprocess.TimeoutExpired:
@@ -234,7 +237,8 @@ class Worker:
                         result.stderr == f"ledger_checkpoint:{reason}\r\n".encode()
                     ):
                         raise CheckpointError(reason)
-        raise RuntimeError(f"hosted {command} failed after two attempts")
+        attempts = "one attempt" if single_attempt else "two attempts"
+        raise RuntimeError(f"hosted {command} failed after {attempts}")
 
     def pull(self, slot, root, ledger):
         self.call("recover", time_key(slot), root, ledger, HISTORY)
@@ -250,6 +254,17 @@ class Worker:
 
     def features(self, marker):
         self.call("features", marker)
+
+    def operational_model(self, pin):
+        from atmosiq.operational_inference import load_operational_artifact
+
+        with TemporaryDirectory(dir=self.work) as temporary:
+            pin_file = Path(temporary) / "registry-pin.json"
+            package_file = Path(temporary) / "operational-model.json"
+            pin_file.write_bytes(canonical(asdict(pin)))
+            self.call("operational-registry", pin_file, package_file)
+            with package_file.open("rb") as package:
+                return load_operational_artifact(pin, package.read(pin.size + 1))
 
     def issue(self, record):
         outgoing = self.work / "issue-handoff.json"
@@ -405,11 +420,19 @@ def completion_matches(store, slot, handoff, marker):
     ) == canonical(handoff["public"])
 
 
-def recover_completion(store, slot, marker):
+def recover_completion(store, slot, marker, *, portfolio=None):
     data = store.get(archive_reference(slot))
     if data is not None:
         try:
-            handoff, _ = checked_handoff(data, slot)
+            handoff, issue = checked_handoff(data, slot)
+            if portfolio is not None and issue.portfolio_version != portfolio:
+                return {
+                    "status": "unavailable",
+                    "health": "unavailable",
+                    "slot": time_key(slot),
+                    "keys": 0,
+                    "reason": "completion_uses_different_operational_portfolio",
+                }
             if completion_matches(store, slot, handoff, marker):
                 return publication_result(handoff)
         except (TypeError, ValueError):
@@ -437,15 +460,25 @@ def pipeline(
     wording=None,
     monitors=(),
     samples=(),
+    operational_pin=None,
+    operational_inputs=None,
+    operational_capture_sha=None,
 ):
     from atmosiq.agents import Agents, captured
+    from atmosiq.operational_inference import read_operational_origin
     from atmosiq.operations import local_captures
     from atmosiq.registry import predictors, read_packages, routing
 
     if slot != utc_hour(slot) or slot > utc_hour(now):
         raise ValueError("pipeline requires an elapsed or current UTC slot")
+    if (
+        (operational_pin is None) != (operational_inputs is None)
+        or (operational_pin is not None and packages is not None)
+        or (operational_capture_sha is not None and operational_pin is None)
+    ):
+        raise ValueError("operational inference requires its Registry pin and source evidence")
     work.mkdir(parents=True, exist_ok=True)
-    manifest = routing()
+    manifest = routing() if operational_pin is None else operational_pin.routing
     root, database = work / "captures", work / "ledger.sqlite"
     phase = "recovery"
     outcome = {
@@ -483,16 +516,31 @@ def pipeline(
         write_snapshot(work / "outcome.json", outcome)
         return result
 
+    def verify_replay_capture():
+        if operational_capture_sha is not None:
+            raw = store.get(key(slot, "capture.json"))
+            if not isinstance(raw, bytes) or sha256(raw).hexdigest() != operational_capture_sha:
+                raise ValueError("stored capture differs from the reviewed operational digest")
+
     try:
         if (data := store.get(key(slot, "complete.json"))) is not None:
-            result = recover_completion(store, slot, data)
+            verify_replay_capture()
+            result = recover_completion(
+                store,
+                slot,
+                data,
+                portfolio=manifest.version if operational_pin is not None else None,
+            )
             if result["status"] == "unavailable":
                 return finish(result, "incomplete", replayed=True)
             outcome["acquisition"] = "verified"
             return finish(result, "verified", replayed=True)
         if (data := store.get(archive_reference(slot))) is not None:
             phase = "publication"
-            handoff, _ = checked_handoff(data, slot)
+            verify_replay_capture()
+            handoff, handoff_issue = checked_handoff(data, slot)
+            if operational_pin is not None and handoff_issue.portfolio_version != manifest.version:
+                raise ValueError("archived handoff uses a different operational portfolio")
             outcome.update(
                 acquisition="verified",
                 forecast=handoff["result"]["health"],
@@ -502,10 +550,13 @@ def pipeline(
             return finish(publish(store, slot, handoff), "verified", replayed=True)
         store.pull(slot, root, database)
         ledger = Ledger(database)
-        reconcile_gaps(store, root, slot)
+        if operational_pin is None:
+            reconcile_gaps(store, root, slot)
         marker = root / slot.strftime(SLOT_FORMAT) / "issue.json"
         phase = "acquisition"
         if not marker.exists():
+            if operational_capture_sha is not None:
+                raise ValueError("a verified immutable capture is required by the operational plan")
             if utc_hour(now) != slot:
                 result = {"status": "missed_acquisition", "slot": time_key(slot)}
                 outcome["acquisition"] = "missed"
@@ -516,6 +567,11 @@ def pipeline(
         captured_issue = capture_bundle(marker)
         if timestamp(captured_issue["issue"]["issue_hour_utc"]) != slot:
             raise ValueError("capture hour does not belong to the workflow slot")
+        if (
+            operational_capture_sha is not None
+            and digest(captured_issue) != operational_capture_sha
+        ):
+            raise ValueError("stored capture differs from the reviewed operational digest")
         outcome["acquisition"] = "verified"
         phase = "capture_persistence"
         store.put(key(slot, "capture.json"), canonical(captured_issue))
@@ -528,9 +584,23 @@ def pipeline(
             outcome["acquisition"] = "incomplete"
             raise ValueError("capture does not carry verified origin and horizon coverage")
         approved = max(now, issue.cutoff)
+        if operational_pin is not None:
+            phase = "feature_verification"
+            store.features(marker)
         phase = "model_loading"
-        model_packages = read_packages(packages, comparison, allow_missing=True) if packages else {}
-        loaded = predictors(model_packages, manifest)
+        if operational_pin is None:
+            model_packages = (
+                read_packages(packages, comparison, allow_missing=True) if packages else {}
+            )
+            loaded = predictors(model_packages, manifest)
+        else:
+            model = store.operational_model(operational_pin)
+            phase = "operational_source_matching"
+            gfs, ensemble, observed = operational_inputs(issue)
+            origin = read_operational_origin(
+                issue, canonical(captured_issue), digest(captured_issue), gfs=gfs, ensemble=ensemble
+            )
+            loaded = model.predictors(issue, origin, observed)
         phase = "agent_execution"
         state = Agents(ledger, wording=wording, monitors=monitors, samples=samples).run(
             issue,
@@ -588,8 +658,9 @@ def pipeline(
         }
         handoff["publication_id"] = digest(handoff)
         validate_handoff(handoff, slot)
-        phase = "feature_verification"
-        store.features(marker)
+        if operational_pin is None:
+            phase = "feature_verification"
+            store.features(marker)
         phase = "ledger_checkpoint"
         if store.get(key(slot, "ledger.sqlite.gz")) is None:
             store.put(
@@ -653,6 +724,9 @@ def main(argv=None):
     parser.add_argument("--sdk-python", type=Path, required=True)
     parser.add_argument("--dataset", required=True)
     parser.add_argument("--packages", type=Path)
+    parser.add_argument("--operational-plan", type=Path)
+    parser.add_argument("--verified-public-output", type=Path)
+    parser.add_argument("--previous-public", type=Path)
     parser.add_argument("--monitoring-key")
     parser.add_argument("--live-llm", action="store_true")
     parser.add_argument("--comparison", type=Path, default=COMPARISON)
@@ -663,10 +737,15 @@ def main(argv=None):
         os.getenv(key) for key in ("HOPSWORKS_PROJECT", "HOPSWORKS_API_KEY")
     ):
         parser.exit(2, "Hosted execution requires authorized project access and credentials.\n")
+    if args.operational_plan and args.packages:
+        parser.error("choose one reviewed operational plan or the research packages")
+    if args.previous_public and not args.verified_public_output:
+        parser.error("previous public evidence requires a verified export destination")
     args.work.mkdir(parents=True, exist_ok=True)
     store = Worker(args.sdk_python, args.work, args.dataset)
     try:
         from atmosiq.monitoring import Monitor
+        from atmosiq.operational_inference import operational_plan
         from atmosiq.wording import openrouter_wording
 
         monitor_data = {}
@@ -676,6 +755,19 @@ def main(argv=None):
                 monitor_data = json.loads(data)
                 if monitor_data.get("schema_version") != 1:
                     raise ValueError("unsupported monitoring evidence schema")
+        inference = {}
+        if args.operational_plan:
+            pin, capture_sha, sources = operational_plan(args.operational_plan)
+
+            def require_existing_capture(*_args, **_kwargs):
+                raise ValueError("a verified immutable capture is required by the operational plan")
+
+            inference = {
+                "operational_pin": pin,
+                "operational_capture_sha": capture_sha,
+                "operational_inputs": sources,
+                "collect": require_existing_capture,
+            }
         result = pipeline(
             store,
             args.work,
@@ -688,7 +780,26 @@ def main(argv=None):
             monitors=[Monitor(**item) for item in monitor_data.get("references", [])],
             samples=monitor_data.get("samples", []),
             wording=openrouter_wording(owner_confirmed=True) if args.live_llm else None,
+            **inference,
         )
+        if args.verified_public_output:
+            from atmosiq.dashboard_data import read_bounded
+            from atmosiq.dashboard_feed import export_verified_store_snapshot
+            from atmosiq.publication import LIMIT
+
+            if result.get("publication") != "verified" or result["status"] != "completed":
+                raise ValueError("verified public export requires an independently completed issue")
+            previous = read_bounded(args.previous_public, LIMIT) if args.previous_public else None
+            result = {
+                **result,
+                "public_export_sha256": export_verified_store_snapshot(
+                    store,
+                    args.slot,
+                    args.verified_public_output,
+                    at=datetime.now(UTC),
+                    previous=previous,
+                ),
+            }
     except CheckpointError as exc:
         parser.exit(1, f"{exc}.\n")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:

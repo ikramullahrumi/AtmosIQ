@@ -324,6 +324,20 @@ def verify_hourly_feature(dataset, slot, *, allow_create=False, read_only=False)
 
 
 def _run_command(args):
+    if args.command == "operational-registry":
+        from atmosiq.operational_inference import RegistryPin, read_operational_registry_artifact
+        from atmosiq.prospective import PILOT_DATASET
+
+        if args.dataset != PILOT_DATASET:
+            raise ValueError("operational Registry lookup requires the approved project scope")
+        with args.pin.open("rb") as source:
+            payload = source.read(4097)
+        if not 0 < len(payload) <= 4096:
+            raise ValueError("operational Registry pin exceeds its byte limit")
+        raw = read_operational_registry_artifact(RegistryPin.deserialize(payload))
+        with args.path.open("xb") as target:
+            target.write(raw)
+        return 0
     if args.command == "verify-capture":
         return verify_capture(args.dataset, args.slot)
     if args.command == "verify-hourly-feature":
@@ -379,6 +393,9 @@ def main(argv=None):
     download = subcommands.add_parser("get")
     download.add_argument("identity")
     download.add_argument("path", type=Path)
+    operational_registry = subcommands.add_parser("operational-registry")
+    operational_registry.add_argument("pin", type=Path)
+    operational_registry.add_argument("path", type=Path)
     upload = subcommands.add_parser("put")
     upload.add_argument("identity")
     upload.add_argument("path", type=Path)
@@ -408,7 +425,7 @@ def main(argv=None):
         subcommands.add_parser(command).add_argument("path", type=Path)
     args = parser.parse_args(argv)
     if args.command not in ("get", "recover") and not args.owner_confirmed:
-        if args.command in ("verify-capture", "inspect-hourly-feature"):
+        if args.command in ("verify-capture", "inspect-hourly-feature", "operational-registry"):
             parser.error("read-only qualification requires confirmed owner authorization")
         parser.error("hosted writes require confirmed owner authorization")
     try:

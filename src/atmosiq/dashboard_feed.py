@@ -2,12 +2,14 @@
 
 import argparse
 import json
+from hashlib import sha256
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from atmosiq.dashboard_data import read_bounded
-from atmosiq.mlops import checked_handoff, publication_result
+from atmosiq.mlops import checked_handoff, key, publication_result
 from atmosiq.publication import LIMIT, canonical, load
-from atmosiq.time import timestamp, utc_hour
+from atmosiq.time import HOUR, timestamp, utc_hour
 
 HANDOFF_LIMIT = 8_000_000
 MARKER_LIMIT = 32_000
@@ -36,6 +38,38 @@ def verified_snapshot(slot, handoff_bytes, marker, public, previous=None):
     return public
 
 
+def export_verified_store_snapshot(store, slot, output, *, at, previous=None):
+    """Materialize only an independently read complete issue for the public publisher."""
+    objects = []
+    for name, limit in (
+        ("handoff.json", HANDOFF_LIMIT),
+        ("complete.json", MARKER_LIMIT),
+        ("public.json", LIMIT),
+    ):
+        data = store.get(key(slot, name))
+        if not isinstance(data, bytes) or not 0 < len(data) <= limit:
+            raise ValueError("required public export evidence is missing or oversized")
+        objects.append(data)
+    public = verified_snapshot(slot, *objects, previous=previous)
+    cutoff = timestamp(load(public)["issue"]["cutoff"])
+    if at.utcoffset() is None or not cutoff <= at < cutoff + 2 * HOUR:
+        raise ValueError("verified issue is outside the public freshness window")
+    write_public_file(output, public)
+    return sha256(public).hexdigest()
+
+
+def write_public_file(output, public):
+    provisional = None
+    try:
+        with NamedTemporaryFile(dir=output.parent, delete=False) as stream:
+            provisional = Path(stream.name)
+            stream.write(public)
+        output.hardlink_to(provisional)
+    finally:
+        if provisional is not None:
+            provisional.unlink(missing_ok=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--slot", required=True, type=timestamp)
@@ -53,8 +87,7 @@ def main(argv=None):
             read_bounded(args.public_readback, LIMIT),
             read_bounded(args.previous_public, LIMIT) if args.previous_public else None,
         )
-        with args.output.open("xb") as output:
-            output.write(public)
+        write_public_file(args.output, public)
     except (OSError, ValueError, KeyError, TypeError):
         parser.exit(1, "Verified dashboard export rejected.\n")
     print(json.dumps({"state": "verified", "bytes": len(public)}, sort_keys=True))
