@@ -19,6 +19,10 @@ on:
         description: SHA-256 of the canonical reviewed scope manifest
         type: string
         required: true
+      packet_sha256:
+        description: SHA-256 of the private continuation payload, otherwise leave empty
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -60,6 +64,7 @@ jobs:
           PUBLISH_CONFIRMATION: ${{ inputs.publication_id }}
           PUBLISH_CAPTURE_SHA256: ${{ inputs.capture_sha256 }}
           PUBLISH_SCOPE_SHA256: ${{ inputs.scope_sha256 }}
+          PUBLISH_PACKET_SHA256: ${{ inputs.packet_sha256 }}
         run: |
           set -euo pipefail
           .store/bin/python -m atmosiq.qualified_publication --fresh-scope | tee -a "$GITHUB_STEP_SUMMARY"
