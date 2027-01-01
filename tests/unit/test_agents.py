@@ -56,8 +56,18 @@ def forecast_rows(values=None):
     )
 
 
-@pytest.mark.parametrize("cost", [0, 0.01])
-def test_openrouter_agents_preserve_facts_and_require_free_reply(tmp_path, monkeypatch, cost):
+@pytest.mark.parametrize(
+    ("cost", "function", "arguments", "valid"),
+    [
+        (0, wording.HEADLINE_TOOL, '{"choice": 1}', True),
+        (0.01, wording.HEADLINE_TOOL, '{"choice": 1}', False),
+        (0, "other_function", '{"choice": 1}', False),
+        (0, wording.HEADLINE_TOOL, '{"choice": 9}', False),
+    ],
+)
+def test_openrouter_agents_preserve_facts_and_require_free_reply(
+    tmp_path, monkeypatch, cost, function, arguments, valid
+):
     monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-only")
     monkeypatch.setenv("OPENROUTER_MODEL", wording.OPENROUTER_FREE_MODEL)
     request = Mock(
@@ -65,7 +75,9 @@ def test_openrouter_agents_preserve_facts_and_require_free_reply(tmp_path, monke
             {
                 "model": wording.OPENROUTER_FREE_MODEL.removesuffix(":free"),
                 "usage": {"cost": cost},
-                "choices": [{"message": {"content": '{"choice": 1}'}}],
+                "choices": [{"message": {"tool_calls": [
+                    {"type": "function", "function": {"name": function, "arguments": arguments}}
+                ]}}],
             },
             200,
             {},
@@ -76,7 +88,7 @@ def test_openrouter_agents_preserve_facts_and_require_free_reply(tmp_path, monke
     forecasts = forecast_rows({"us_aqi": 151})
     client = wording.openrouter_wording(owner_confirmed=True, attempts=1)
 
-    if cost:
+    if not valid:
         with pytest.raises(ValueError, match="did not both qualify"):
             qualify_openrouter_agents(issue, forecasts, tmp_path, client)
         ledger = Ledger(tmp_path / "openrouter.sqlite")
@@ -93,7 +105,10 @@ def test_openrouter_agents_preserve_facts_and_require_free_reply(tmp_path, monke
     assert alert["rule"] == "us_aqi"
     assert alert["severity"] == 2
     assert report["highlights"]
-    assert all(call.kwargs == {"structured": True} for call in request.call_args_list)
+    assert all(
+        call.kwargs == {"headline_count": len(json.loads(call.args[0])["headlines"])}
+        for call in request.call_args_list
+    )
 
 
 def captures(issue, aqi=60.0):

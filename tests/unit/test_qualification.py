@@ -291,6 +291,26 @@ def test_openrouter_probe_requires_exact_free_route(monkeypatch, model, cost, ex
         "allow_fallbacks": False,
         "max_price": {"prompt": 0, "completion": 0, "request": 0},
     }
+    assert "tools" not in payload
+
+
+def test_openrouter_headline_request_uses_supported_function_call(monkeypatch):
+    response = BytesIO(b"{}")
+    response.status, response.headers = 200, {}
+    requests = Mock(return_value=response)
+    monkeypatch.setattr(provider_wording, "build_opener", lambda _: SimpleNamespace(open=requests))
+
+    provider_wording.request_openrouter("choose", "fixture-only", 5, headline_count=2)
+
+    payload = json.loads(requests.call_args.args[0].data)
+    (tool,) = payload["tools"]
+    assert tool["function"]["parameters"]["properties"]["choice"]["enum"] == [0, 1]
+    assert payload["tool_choice"] == {
+        "type": "function",
+        "function": {"name": provider_wording.HEADLINE_TOOL},
+    }
+    assert payload["reasoning"] == {"enabled": False}
+    assert "response_format" not in payload
 
 
 def test_protected_openrouter_probe_refuses_a_paid_model_before_network(monkeypatch, capsys):
