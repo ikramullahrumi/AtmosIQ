@@ -48,7 +48,9 @@ from atmosiq.time import timestamp
 MODEL = "openai/gpt-oss-20b"
 ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 MODEL_METADATA_ENDPOINT = "https://api.groq.com/openai/v1/models/"
-GROQ_USER_AGENT = "AtmosIQ/1.0 (Python-urllib/3.13)"
+USER_AGENT = "AtmosIQ/1.0 (Python-urllib/3.13)"
+OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_FREE_MODEL = "nvidia/nemotron-3.5-lightning:free"
 TIMEOUT = 5
 MAX_RESPONSE = 16_384
 MAX_ERROR = 4_096
@@ -63,9 +65,9 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-class GroqRequestRejected(Exception):
+class CompletionRejected(Exception):
     def __init__(self, diagnostics):
-        super().__init__("Groq rejected the request")
+        super().__init__("Provider rejected the completion request")
         self.diagnostics = diagnostics
 
 
@@ -156,7 +158,7 @@ def verify_groq_model_access(key):
         headers={
             "Authorization": f"Bearer {key}",
             "Accept": "application/json",
-            "User-Agent": GROQ_USER_AGENT,
+            "User-Agent": USER_AGENT,
         },
         method="GET",
     )
@@ -179,15 +181,15 @@ def verify_groq_model_access(key):
     }
 
 
-def _complete(payload, key, *, probe=False):
+def _complete(payload, key, *, endpoint=ENDPOINT, probe=False):
     request = Request(
-        ENDPOINT,
+        endpoint,
         data=json.dumps(payload).encode(),
         headers={
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": GROQ_USER_AGENT,
+            "User-Agent": USER_AGENT,
         },
     )
     with request_deadline():
@@ -201,10 +203,10 @@ def _complete(payload, key, *, probe=False):
                 diagnostics = safe_api_error(error)
                 if probe:
                     diagnostics["response_headers"] = probe_headers(error.headers)
-                raise GroqRequestRejected(diagnostics) from None
+                raise CompletionRejected(diagnostics) from None
     if status != 200 or len(data) > MAX_RESPONSE:
         raise ValueError("unexpected completion response")
-    return json.loads(data)["choices"][0]["message"]["content"], status, headers
+    return json.loads(data), status, headers
 
 
 def verify_groq_completion(key):
@@ -216,7 +218,8 @@ def verify_groq_completion(key):
         "max_completion_tokens": 128,
     }
     try:
-        content, status, headers = _complete(payload, key, probe=True)
+        reply, status, headers = _complete(payload, key, probe=True)
+        content = reply["choices"][0]["message"]["content"]
         result = {
             "status": (
                 "completion_verified"
@@ -227,12 +230,59 @@ def verify_groq_completion(key):
             "request_id": _request_id(headers),
             "response_headers": probe_headers(headers),
         }
-    except GroqRequestRejected as error:
+    except CompletionRejected as error:
         result = {"status": "completion_rejected", **error.diagnostics}
     return {
         "model": MODEL,
         "latency_ms": round((monotonic() - start) * 1000),
         "https_proxy_selected": using_proxy,
+        **result,
+    }
+
+
+def verify_openrouter_completion(key):
+    """Qualify one hosted request to the exact free catalog entry."""
+    payload = {
+        "model": OPENROUTER_FREE_MODEL,
+        "messages": [{"role": "user", "content": "Reply with exactly CONNECTION SUCCESSFUL."}],
+        "max_tokens": 256,
+        "provider": {
+            "allow_fallbacks": False,
+            "max_price": {"prompt": 0, "completion": 0, "request": 0},
+        },
+    }
+    start = monotonic()
+    try:
+        reply, status, headers = _complete(payload, key, endpoint=OPENROUTER_ENDPOINT, probe=True)
+    except CompletionRejected as error:
+        result = {"status": "completion_rejected", **error.diagnostics}
+    else:
+        usage = reply.get("usage")
+        cost = usage.get("cost") if isinstance(usage, dict) else None
+        allowed_models = (OPENROUTER_FREE_MODEL, OPENROUTER_FREE_MODEL.removesuffix(":free"))
+        free_route = (
+            reply.get("model") in allowed_models
+            and type(cost) in (int, float)
+            and cost == 0
+        )
+        content = reply["choices"][0]["message"]["content"]
+        if not free_route:
+            verdict = "free_route_unverified"
+        elif isinstance(content, str) and content.strip() == "CONNECTION SUCCESSFUL":
+            verdict = "completion_verified"
+        else:
+            verdict = "unexpected_completion"
+        result = {
+            "status": verdict,
+            "http_status": status,
+            "zero_cost_verified": free_route,
+            "request_id": _request_id(headers),
+            "response_headers": probe_headers(headers),
+        }
+    return {
+        "provider": "openrouter",
+        "model": OPENROUTER_FREE_MODEL,
+        "latency_ms": round((monotonic() - start) * 1000),
         **result,
     }
 
@@ -245,8 +295,8 @@ def transport(prompt, key):
         "reasoning_effort": "low",
         "max_completion_tokens": 256,
     }
-    content, _, _ = _complete(payload, key)
-    return json.loads(content)
+    reply, _, _ = _complete(payload, key)
+    return json.loads(reply["choices"][0]["message"]["content"])
 
 
 def evaluate(fixture, send):
@@ -287,7 +337,7 @@ def evaluate(fixture, send):
                     or sorted(indices) != default["fact_order"]
                 ):
                     raise ValueError("the report must retain each fact exactly once")
-        except GroqRequestRejected as error:
+        except CompletionRejected as error:
             diagnostics = error.diagnostics
             failure = "provider_http_failure"
         except (OSError, URLError, HTTPException):
@@ -446,7 +496,10 @@ def log_wording_calls(records, workflow_run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "operation", choices=("fetch", "prepare", "send", "offline", "access", "completion", "log")
+        "operation",
+        choices=(
+            "fetch", "prepare", "send", "offline", "access", "completion", "openrouter", "log"
+        ),
     )
     parser.add_argument("fixture", type=Path, nargs="?")
     parser.add_argument("evidence", type=Path, nargs="?")
@@ -454,6 +507,13 @@ def main():
     try:
         if args.operation != "offline":
             admit()
+        if args.operation == "openrouter":
+            openrouter_key = os.getenv("OPENROUTER_API_KEY")
+            if not openrouter_key or os.getenv("OPENROUTER_MODEL") != OPENROUTER_FREE_MODEL:
+                raise ValueError("expected the protected OpenRouter key and exact free model")
+            result = verify_openrouter_completion(openrouter_key)
+            print(json.dumps(result, sort_keys=True))
+            return int(result["status"] != "completion_verified")
         if args.operation in ("access", "completion"):
             groq_key = os.getenv("GROQ_API_KEY")
             if not groq_key or os.getenv("GROQ_MODEL") != MODEL:

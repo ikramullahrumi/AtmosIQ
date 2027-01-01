@@ -250,6 +250,61 @@ def test_minimal_completion_posts_once_without_structured_options(monkeypatch, c
     }
 
 
+@pytest.mark.parametrize(
+    ("model", "cost", "expected"),
+    [
+        (wording.OPENROUTER_FREE_MODEL, 0, "completion_verified"),
+        (wording.OPENROUTER_FREE_MODEL.removesuffix(":free"), 0, "completion_verified"),
+        (wording.OPENROUTER_FREE_MODEL, 0.01, "free_route_unverified"),
+        (wording.OPENROUTER_FREE_MODEL, None, "free_route_unverified"),
+        ("another-model", 0, "free_route_unverified"),
+    ],
+)
+def test_openrouter_probe_requires_exact_free_route(monkeypatch, model, cost, expected):
+    response = BytesIO(
+        json.dumps(
+            {
+                "model": model,
+                "choices": [{"message": {"content": "CONNECTION SUCCESSFUL"}}],
+                "usage": {"cost": cost},
+            }
+        ).encode()
+    )
+    response.status, response.headers = 200, {}
+    requests = Mock(return_value=response)
+    monkeypatch.setattr(wording, "request_deadline", nullcontext)
+    monkeypatch.setattr(wording, "build_opener", lambda _: SimpleNamespace(open=requests))
+    receipt = wording.verify_openrouter_completion("fixture-only")
+
+    assert receipt["status"] == expected
+    assert receipt["zero_cost_verified"] == (expected == "completion_verified")
+    assert "fixture-only" not in repr(receipt)
+    requests.assert_called_once()
+    (request,) = requests.call_args.args
+    assert request.full_url == "https://openrouter.ai/api/v1/chat/completions"
+    assert request.get_method() == "POST"
+    assert requests.call_args.kwargs == {"timeout": wording.TIMEOUT}
+    payload = json.loads(request.data)
+    assert payload["model"] == wording.OPENROUTER_FREE_MODEL and "models" not in payload
+    assert payload["provider"] == {
+        "allow_fallbacks": False,
+        "max_price": {"prompt": 0, "completion": 0, "request": 0},
+    }
+
+
+def test_protected_openrouter_probe_refuses_a_paid_model_before_network(monkeypatch, capsys):
+    probe = Mock()
+    monkeypatch.setattr("sys.argv", ["wording", "openrouter"])
+    monkeypatch.setattr(wording, "admit", Mock())
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-only")
+    monkeypatch.setenv("OPENROUTER_MODEL", wording.OPENROUTER_FREE_MODEL.removesuffix(":free"))
+    monkeypatch.setattr(wording, "verify_openrouter_completion", probe)
+
+    assert wording.main() == 1
+    probe.assert_not_called()
+    assert capsys.readouterr().out == "stage=wording_openrouter exception=ValueError\n"
+
+
 @pytest.fixture
 def protected_probe(monkeypatch):
     key = "fixture-credential"

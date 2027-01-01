@@ -23,6 +23,7 @@ on:
           - wording
           - wording-qualification
           - groq-access
+          - openrouter-probe
 
 permissions:
   contents: read
@@ -37,10 +38,10 @@ jobs:
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
       github.repository == 'ikramullahrumi/AtmosIQ' &&
       github.sha == inputs.release_sha && inputs.confirmed && github.run_attempt == 1 &&
-      contains(fromJSON('["register","registry-readback","recovery","wording","wording-qualification","groq-access"]'), inputs.operation)
+      contains(fromJSON('["register","registry-readback","recovery","wording","wording-qualification","groq-access","openrouter-probe"]'), inputs.operation)
     runs-on: ubuntu-latest
     environment: atmosiq-operations
-    timeout-minutes: ${{ inputs.operation == 'recovery' && 25 || startsWith(inputs.operation, 'wording') && 10 || inputs.operation == 'groq-access' && 10 || 15 }}
+    timeout-minutes: ${{ inputs.operation == 'recovery' && 25 || startsWith(inputs.operation, 'wording') && 10 || inputs.operation == 'groq-access' && 10 || inputs.operation == 'openrouter-probe' && 10 || 15 }}
     env:
       HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
       HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
@@ -70,7 +71,17 @@ jobs:
           set -euo pipefail
           .forecast/bin/python -m atmosiq.qualification_wording completion \
             2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verify one free OpenRouter completion
+        if: inputs.operation == 'openrouter-probe'
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
+        run: |
+          set -euo pipefail
+          .forecast/bin/python -m atmosiq.qualification_wording openrouter \
+            2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Install the locked Hopsworks runtime
+        if: inputs.operation != 'openrouter-probe'
         run: |
           set -euo pipefail
           python -m venv .store
