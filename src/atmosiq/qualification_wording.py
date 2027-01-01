@@ -483,6 +483,7 @@ def qualify_openrouter_agents(issue, forecasts, work, wording):
     expected_alert.pop("wording")
     expected_report.pop("wording")
     if alert != expected_alert or report != expected_report:
+        print(json.dumps({"deterministic_facts_verified": False}))
         raise ValueError("LLM wording changed deterministic forecast or hazard facts")
     calls = [event["record"] for event in assisted.activities("llm_call")]
     if (
@@ -495,6 +496,13 @@ def qualify_openrouter_agents(issue, forecasts, work, wording):
         or alert_wording != "llm_selected"
         or report_wording != "llm_selected"
     ):
+        print(json.dumps({
+            "deterministic_facts_verified": True,
+            "wording_calls": [
+                {key: call[key] for key in ("agent", "status", "failure", "latency_ms")}
+                for call in calls
+            ],
+        }, sort_keys=True))
         raise ValueError("the two bounded OpenRouter wording calls did not both qualify")
     receipt = {
         "alert_severity": alert["severity"],

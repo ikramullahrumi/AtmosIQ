@@ -14,6 +14,7 @@ from atmosiq.model_selection import document_hash
 GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_FREE_MODEL = "nvidia/nemotron-3.5-lightning:free"
+HEADLINE_TOOL = "select_headline"
 USER_AGENT = "AtmosIQ/1.0 (Python-urllib/3.13)"
 MODEL_NAME = re.compile(r"[a-zA-Z0-9_.:/-]{1,100}")
 LIMIT = 8192
@@ -24,7 +25,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request_openrouter(content, key, timeout, *, structured=False):
+def request_openrouter(content, key, timeout, *, headline_count=None):
     payload = {
         "model": OPENROUTER_FREE_MODEL,
         "messages": [{"role": "user", "content": content}],
@@ -34,8 +35,24 @@ def request_openrouter(content, key, timeout, *, structured=False):
             "max_price": {"prompt": 0, "completion": 0, "request": 0},
         },
     }
-    if structured:
-        payload["response_format"] = {"type": "json_object"}
+    if headline_count is not None:
+        payload["reasoning"] = {"enabled": False}
+        payload["tools"] = [{
+            "type": "function",
+            "function": {
+                "name": HEADLINE_TOOL,
+                "description": "Select the zero-based index of one of the supplied headlines.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "choice": {"type": "integer", "enum": list(range(headline_count))}
+                    },
+                    "required": ["choice"],
+                    "additionalProperties": False,
+                },
+            },
+        }]
+        payload["tool_choice"] = {"type": "function", "function": {"name": HEADLINE_TOOL}}
     request = Request(
         OPENROUTER_ENDPOINT,
         data=json.dumps(payload).encode(),
@@ -180,9 +197,15 @@ def openrouter_wording(*, owner_confirmed, attempts=2):
         raise ValueError("live wording requires the protected OpenRouter key and exact free model")
 
     def transport(_model, prompt, timeout):
-        response, _, _ = request_openrouter(json.dumps(prompt), key, timeout, structured=True)
+        prompt = {**prompt, "instruction": f"Choose one headline by calling {HEADLINE_TOOL}."}
+        response, _, _ = request_openrouter(
+            json.dumps(prompt), key, timeout, headline_count=len(prompt["headlines"])
+        )
         if not openrouter_free_reply(response):
             raise ValueError("OpenRouter completion did not verify the expected zero-cost route")
-        return response["choices"][0]["message"]["content"]
+        (call,) = response["choices"][0]["message"]["tool_calls"]
+        if call["type"] != "function" or call["function"]["name"] != HEADLINE_TOOL:
+            raise ValueError("OpenRouter returned an unexpected headline selection function")
+        return call["function"]["arguments"]
 
     return Wording(OPENROUTER_FREE_MODEL, transport, attempts=attempts)
