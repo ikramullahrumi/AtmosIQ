@@ -667,7 +667,7 @@ def main(argv=None):
     store = Worker(args.sdk_python, args.work, args.dataset)
     try:
         from atmosiq.monitoring import Monitor
-        from atmosiq.wording import groq_wording
+        from atmosiq.wording import openrouter_wording
 
         monitor_data = {}
         if args.monitoring_key:
@@ -687,7 +687,7 @@ def main(argv=None):
             daily=args.slot.astimezone(LOCAL_TIME).hour == 7,
             monitors=[Monitor(**item) for item in monitor_data.get("references", [])],
             samples=monitor_data.get("samples", []),
-            wording=groq_wording(owner_confirmed=True) if args.live_llm else None,
+            wording=openrouter_wording(owner_confirmed=True) if args.live_llm else None,
         )
     except CheckpointError as exc:
         parser.exit(1, f"{exc}.\n")

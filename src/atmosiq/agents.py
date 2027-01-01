@@ -24,7 +24,7 @@ from atmosiq.operations import COMPARISON, WORK, load_inputs, load_predictors
 from atmosiq.registry import routing
 from atmosiq.targets import HORIZONS, OUTPUTS
 from atmosiq.time import HOUR, LOCAL_TIME, as_utc, timestamp
-from atmosiq.wording import groq_wording
+from atmosiq.wording import openrouter_wording
 
 
 class GraphState(TypedDict):
@@ -300,7 +300,10 @@ class Agents:
             if event["transition"] == "resolved":
                 title, wording = f"{headline} advisory resolved", "deterministic"
             else:
-                title, wording = self.title(state, identity, "alert", choices)
+                facts = {
+                    field: event[field] for field in ("rule", "category", "transition", "severity")
+                }
+                title, wording = self.title(state, identity, "alert", facts, choices)
             stored = self.ledger.record_alert(
                 state,
                 identity,
@@ -353,10 +356,10 @@ class Agents:
             "results": results,
         }
 
-    def title(self, state, identity, agent, choices):
+    def title(self, state, identity, agent, subject, choices):
         if self.wording is None:
             return choices[0], "deterministic"
-        return self.wording.choose(self.ledger, state.run_id, identity, agent, agent, choices)
+        return self.wording.choose(self.ledger, state.run_id, identity, agent, subject, choices)
 
     def report(self, state, daily):
         issue = state.issue
@@ -374,10 +377,17 @@ class Agents:
             prior = self.ledger.activity_event(identity)
             if prior is None:
                 alert = self.ledger.activity_event(key)["record"] if trigger == "alert" else None
+                highlights = forecast_highlights(rows)
                 title, wording = self.title(
                     state,
                     identity,
                     "report",
+                    {
+                        "issue_time": metadata["issue"],
+                        "health": metadata["health"],
+                        "source_counts": counts,
+                        "highlights": highlights,
+                    },
                     (
                         "Lahore forecast report",
                         "Lahore weather and air-quality outlook",
@@ -408,7 +418,6 @@ class Agents:
                     )
                 else:
                     lines.append("No compatible drift result is available for this issue.")
-                highlights = forecast_highlights(rows)
                 for item in highlights:
                     name = item["output"].replace("_", " ")
                     lines.append(
@@ -486,7 +495,7 @@ def main(argv=None):
             rules=rules,
             monitors=[Monitor(**item) for item in evidence.get("references", [])],
             samples=evidence.get("samples", []),
-            wording=groq_wording(owner_confirmed=True) if args.owner_confirmed_llm else None,
+            wording=openrouter_wording(owner_confirmed=True) if args.owner_confirmed_llm else None,
         )
         result = agents.run(
             issue,

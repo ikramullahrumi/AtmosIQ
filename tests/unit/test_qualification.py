@@ -12,6 +12,7 @@ import pytest
 
 from atmosiq import qualification as checks
 from atmosiq import qualification_wording as wording
+from atmosiq import wording as provider_wording
 from atmosiq.feature_store import StoreFailure
 from atmosiq.qualification_wording import evaluate
 
@@ -273,7 +274,7 @@ def test_openrouter_probe_requires_exact_free_route(monkeypatch, model, cost, ex
     response.status, response.headers = 200, {}
     requests = Mock(return_value=response)
     monkeypatch.setattr(wording, "request_deadline", nullcontext)
-    monkeypatch.setattr(wording, "build_opener", lambda _: SimpleNamespace(open=requests))
+    monkeypatch.setattr(provider_wording, "build_opener", lambda _: SimpleNamespace(open=requests))
     receipt = wording.verify_openrouter_completion("fixture-only")
 
     assert receipt["status"] == expected
@@ -387,7 +388,8 @@ def test_probe_stops_on_rejection_and_reports_only_safe_fields(
     }
 
 
-def test_wording_logs_use_only_the_existing_activity_group_and_read_back(monkeypatch):
+@pytest.mark.parametrize("openrouter", [False, True])
+def test_wording_logs_use_only_the_existing_activity_group_and_read_back(monkeypatch, openrouter):
     store, reader = Mock(), Mock()
     remote, saved = store.get_feature_group.return_value, reader.get_feature_group.return_value
     connect = Mock(side_effect=[store, reader])
@@ -413,7 +415,11 @@ def test_wording_logs_use_only_the_existing_activity_group_and_read_back(monkeyp
             "status": "accepted",
         },
     ]
-    receipt = wording.log_wording_calls(records, "123")
+    model = wording.OPENROUTER_FREE_MODEL if openrouter else wording.MODEL
+    provider = "openrouter" if openrouter else "groq"
+    if openrouter:
+        records = [dict(record, model=model, zero_cost_verified=True) for record in records]
+    receipt = wording.log_wording_calls(records, "123", openrouter=openrouter)
 
     assert receipt == {
         "group": wording.ACTIVITY.name,
@@ -429,14 +435,28 @@ def test_wording_logs_use_only_the_existing_activity_group_and_read_back(monkeyp
         handle.get_feature_group.assert_called_once_with(name=wording.ACTIVITY.name, version=1)
     frame = remote.insert.call_args.args[0]
     assert list(frame["event_id"]) == [
-        "groq-qualification:123:alert",
-        "groq-qualification:123:report",
+        f"{provider}-qualification:123:alert",
+        f"{provider}-qualification:123:report",
     ]
     assert list(frame["kind"]) == ["llm_call", "llm_call"]
     assert [json.loads(payload) for payload in frame["payload"]] == [
-        {"model": wording.MODEL, "capture_sha256": wording.CAPTURE_SHA256, **row}
+        {"model": model, "capture_sha256": wording.CAPTURE_SHA256, **row}
         for row in records
     ]
+
+
+def test_openrouter_log_requires_two_verified_free_calls(monkeypatch):
+    connect = Mock()
+    monkeypatch.setattr(wording, "hosted_feature_store", connect)
+    records = [
+        {"phase": phase, "model": wording.OPENROUTER_FREE_MODEL, "zero_cost_verified": False}
+        for phase in ("alert", "report")
+    ]
+
+    with pytest.raises(ValueError, match="exact zero-cost"):
+        wording.log_wording_calls(records, "123", openrouter=True)
+
+    connect.assert_not_called()
 
 
 def test_wording_logs_refuse_to_create_missing_group(monkeypatch):

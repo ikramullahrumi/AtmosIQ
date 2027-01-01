@@ -98,9 +98,11 @@ Start with the manual smoke and a dedicated Hopsworks Resources dataset. Set
 the project and host in protected environment settings, and supply
 HOPSWORKS_API_KEY through that environment's secret store. Prepare the dataset
 directory for private captures and ledgers. Manual runs require owner
-confirmation. Live wording additionally requires separate approval and the
-GROQ_MODEL and GROQ_API_KEY settings. The SDK worker exchanges checked files
-and never provides its credentials to the public snapshot.
+confirmation. Live wording uses the protected `OPENROUTER_API_KEY` and
+`OPENROUTER_MODEL=nvidia/nemotron-3.5-lightning:free` settings. The protected
+`openrouter-agents` operation compares two headlines against deterministic
+alert and report facts, then verifies two call logs in the existing activity
+group. The SDK worker keeps credentials out of public snapshots.
 
 Each Lahore UTC slot has separate immutable capture, checkpoint, handoff and
 publication records. The previous 48 hours of verified captures and the most

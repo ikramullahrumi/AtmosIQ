@@ -1,18 +1,66 @@
-"""Bounded Groq wording with deterministic, fact-preserving templates."""
+"""Bounded provider wording with deterministic, fact-preserving templates."""
 
 import json
 import os
 import re
 from dataclasses import dataclass
+from http.client import HTTPException
 from time import monotonic
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from atmosiq.model_selection import document_hash
 
 GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_FREE_MODEL = "nvidia/nemotron-3.5-lightning:free"
+USER_AGENT = "AtmosIQ/1.0 (Python-urllib/3.13)"
 MODEL_NAME = re.compile(r"[a-zA-Z0-9_.:/-]{1,100}")
 LIMIT = 8192
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, new_url):
+        return None
+
+
+def request_openrouter(content, key, timeout, *, structured=False):
+    payload = {
+        "model": OPENROUTER_FREE_MODEL,
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": 256,
+        "provider": {
+            "allow_fallbacks": False,
+            "max_price": {"prompt": 0, "completion": 0, "request": 0},
+        },
+    }
+    if structured:
+        payload["response_format"] = {"type": "json_object"}
+    request = Request(
+        OPENROUTER_ENDPOINT,
+        data=json.dumps(payload).encode(),
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        },
+    )
+    with build_opener(NoRedirect()).open(request, timeout=timeout) as response:
+        data, status, headers = response.read(2 * LIMIT + 1), response.status, response.headers
+    if status != 200 or len(data) > 2 * LIMIT:
+        raise ValueError("unexpected OpenRouter completion response")
+    result = json.loads(data)
+    if not isinstance(result, dict):
+        raise ValueError("OpenRouter completion must be a JSON object")
+    return result, status, headers
+
+
+def openrouter_free_reply(reply):
+    usage = reply.get("usage")
+    cost = usage.get("cost") if isinstance(usage, dict) else None
+    models = (OPENROUTER_FREE_MODEL, OPENROUTER_FREE_MODEL.removesuffix(":free"))
+    return reply.get("model") in models and type(cost) in (int, float) and cost == 0
 
 
 @dataclass(frozen=True)
@@ -63,6 +111,8 @@ class Wording:
                 except (TimeoutError, URLError) as exc:
                     why = exc.reason if isinstance(exc, URLError) else exc
                     reason = "timeout" if isinstance(why, TimeoutError) else "connection"
+                except (OSError, HTTPException):
+                    reason = "connection"
                 except (ValueError, TypeError, KeyError, IndexError):
                     reason = "invalid_response"
                 saved = ledger.record_activity(
@@ -120,3 +170,19 @@ def groq_wording(*, owner_confirmed):
         return json.loads(data)["choices"][0]["message"]["content"]
 
     return Wording(model, transport)
+
+
+def openrouter_wording(*, owner_confirmed, attempts=2):
+    if not owner_confirmed:
+        raise PermissionError("live LLM calls require owner confirmation")
+    key = os.getenv("OPENROUTER_API_KEY")
+    if not key or os.getenv("OPENROUTER_MODEL") != OPENROUTER_FREE_MODEL:
+        raise ValueError("live wording requires the protected OpenRouter key and exact free model")
+
+    def transport(_model, prompt, timeout):
+        response, _, _ = request_openrouter(json.dumps(prompt), key, timeout, structured=True)
+        if not openrouter_free_reply(response):
+            raise ValueError("OpenRouter completion did not verify the expected zero-cost route")
+        return response["choices"][0]["message"]["content"]
+
+    return Wording(OPENROUTER_FREE_MODEL, transport, attempts=attempts)

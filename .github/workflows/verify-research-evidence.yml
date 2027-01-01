@@ -24,6 +24,7 @@ on:
           - wording-qualification
           - groq-access
           - openrouter-probe
+          - openrouter-agents
 
 permissions:
   contents: read
@@ -38,10 +39,10 @@ jobs:
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
       github.repository == 'ikramullahrumi/AtmosIQ' &&
       github.sha == inputs.release_sha && inputs.confirmed && github.run_attempt == 1 &&
-      contains(fromJSON('["register","registry-readback","recovery","wording","wording-qualification","groq-access","openrouter-probe"]'), inputs.operation)
+      contains(fromJSON('["register","registry-readback","recovery","wording","wording-qualification","groq-access","openrouter-probe","openrouter-agents"]'), inputs.operation)
     runs-on: ubuntu-latest
     environment: atmosiq-operations
-    timeout-minutes: ${{ inputs.operation == 'recovery' && 25 || startsWith(inputs.operation, 'wording') && 10 || inputs.operation == 'groq-access' && 10 || inputs.operation == 'openrouter-probe' && 10 || 15 }}
+    timeout-minutes: ${{ inputs.operation == 'recovery' && 25 || startsWith(inputs.operation, 'wording') && 10 || inputs.operation == 'groq-access' && 10 || startsWith(inputs.operation, 'openrouter-') && 10 || 15 }}
     env:
       HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
       HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT }}
@@ -106,7 +107,7 @@ jobs:
           .store/bin/python -m atmosiq.qualification recovery --owner-confirmed \
             2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Read the existing pinned capture
-        if: startsWith(inputs.operation, 'wording')
+        if: startsWith(inputs.operation, 'wording') || inputs.operation == 'openrouter-agents'
         env:
           HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_SMOKE_API_KEY }}
         run: |
@@ -114,6 +115,25 @@ jobs:
           umask 077
           .store/bin/python -m atmosiq.qualification_wording fetch "$RUNNER_TEMP/capture.json" \
             2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verify free OpenRouter wording through Alert and Report
+        if: inputs.operation == 'openrouter-agents'
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
+        run: |
+          set -euo pipefail
+          umask 077
+          .forecast/bin/python -m atmosiq.qualification_wording openrouter-agents \
+            "$RUNNER_TEMP/capture.json" "$RUNNER_TEMP/openrouter-evidence.json" \
+            2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Persist and verify the two OpenRouter call logs
+        if: inputs.operation == 'openrouter-agents'
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+        run: |
+          set -euo pipefail
+          .store/bin/python -m atmosiq.qualification_wording log-openrouter \
+            "$RUNNER_TEMP/openrouter-evidence.json" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Reconstruct and verify the approved wording packet
         if: startsWith(inputs.operation, 'wording')
         run: |
