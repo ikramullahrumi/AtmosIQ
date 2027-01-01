@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import HTTPRedirectHandler, Request, build_opener, getproxies, proxy_bypass
+from urllib.request import Request, build_opener, getproxies, proxy_bypass
 
 from atmosiq.alerts import RULES, assess
 from atmosiq.feature_store import (
@@ -29,7 +29,7 @@ from atmosiq.feature_store import (
     raw_at_issue,
 )
 from atmosiq.forecast import Issue, forecast
-from atmosiq.ledger import issue_health
+from atmosiq.ledger import Ledger, issue_health
 from atmosiq.model_selection import document_hash
 from atmosiq.pipeline_store import (
     CAPTURE_SHA256,
@@ -44,13 +44,18 @@ from atmosiq.qualification import PILOT_PROJECT, admit, pinned_download
 from atmosiq.registry import routing
 from atmosiq.targets import OUTPUTS
 from atmosiq.time import timestamp
+from atmosiq.wording import (
+    OPENROUTER_FREE_MODEL,
+    USER_AGENT,
+    NoRedirect,
+    openrouter_free_reply,
+    openrouter_wording,
+    request_openrouter,
+)
 
 MODEL = "openai/gpt-oss-20b"
 ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
 MODEL_METADATA_ENDPOINT = "https://api.groq.com/openai/v1/models/"
-USER_AGENT = "AtmosIQ/1.0 (Python-urllib/3.13)"
-OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
-OPENROUTER_FREE_MODEL = "nvidia/nemotron-3.5-lightning:free"
 TIMEOUT = 5
 MAX_RESPONSE = 16_384
 MAX_ERROR = 4_096
@@ -58,11 +63,6 @@ MODEL_ACCESS_CODES = frozenset(
     {"model_permission_blocked_org", "model_permission_blocked_project", "model_terms_required"}
 )
 FIXTURE_SHA256 = "8cab50835b39649d304f3d67ed37ee527e11d0bd3b146fc21bfeec64b1cbe76a"
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, message, headers, new_url):
-        return None
 
 
 class CompletionRejected(Exception):
@@ -181,9 +181,9 @@ def verify_groq_model_access(key):
     }
 
 
-def _complete(payload, key, *, endpoint=ENDPOINT, probe=False):
+def _complete(payload, key, *, probe=False):
     request = Request(
-        endpoint,
+        ENDPOINT,
         data=json.dumps(payload).encode(),
         headers={
             "Authorization": f"Bearer {key}",
@@ -242,29 +242,21 @@ def verify_groq_completion(key):
 
 def verify_openrouter_completion(key):
     """Qualify one hosted request to the exact free catalog entry."""
-    payload = {
-        "model": OPENROUTER_FREE_MODEL,
-        "messages": [{"role": "user", "content": "Reply with exactly CONNECTION SUCCESSFUL."}],
-        "max_tokens": 256,
-        "provider": {
-            "allow_fallbacks": False,
-            "max_price": {"prompt": 0, "completion": 0, "request": 0},
-        },
-    }
     start = monotonic()
     try:
-        reply, status, headers = _complete(payload, key, endpoint=OPENROUTER_ENDPOINT, probe=True)
-    except CompletionRejected as error:
-        result = {"status": "completion_rejected", **error.diagnostics}
+        with request_deadline():
+            reply, status, headers = request_openrouter(
+                "Reply with exactly CONNECTION SUCCESSFUL.", key, TIMEOUT
+            )
+    except HTTPError as error:
+        with error:
+            result = {
+                "status": "completion_rejected",
+                **safe_api_error(error),
+                "response_headers": probe_headers(error.headers),
+            }
     else:
-        usage = reply.get("usage")
-        cost = usage.get("cost") if isinstance(usage, dict) else None
-        allowed_models = (OPENROUTER_FREE_MODEL, OPENROUTER_FREE_MODEL.removesuffix(":free"))
-        free_route = (
-            reply.get("model") in allowed_models
-            and type(cost) in (int, float)
-            and cost == 0
-        )
+        free_route = openrouter_free_reply(reply)
         content = reply["choices"][0]["message"]["content"]
         if not free_route:
             verdict = "free_route_unverified"
@@ -398,9 +390,7 @@ def self_test(fixture):
     print("Verified two simulated calls, deterministic timeout fallback, and schema rejection.")
 
 
-def capture_fixture(marker):
-    from atmosiq.agents import forecast_highlights
-
+def capture_forecast(marker):
     policy = routing()
     records = capture_inputs(raw_at_issue(marker, include_horizons=True))
     issue = Issue(
@@ -409,9 +399,14 @@ def capture_fixture(marker):
         max(row.published_issue_at for row in records),
         policy.version,
     )
-    forecasts = [
-        item.row(issue) for item in forecast(issue, policy, records, {}, provider_fallback=OUTPUTS)
-    ]
+    return issue, tuple(forecast(issue, policy, records, {}, provider_fallback=OUTPUTS))
+
+
+def capture_fixture(marker):
+    from atmosiq.agents import forecast_highlights
+
+    issue, values = capture_forecast(marker)
+    forecasts = [item.row(issue) for item in values]
     (rule,) = (rule for rule in RULES if rule.name == "us_aqi")
     hazard = assess(forecasts, rule, as_of=issue.cutoff)
     maximum = max(hazard["triggers"], key=lambda item: item["value"])
@@ -462,13 +457,78 @@ def capture_fixture(marker):
     }
 
 
-def log_wording_calls(records, workflow_run):
+def qualify_openrouter_agents(issue, forecasts, work, wording):
+    """Check actual agent events against a deterministic replay of the same inputs."""
+    from atmosiq.agents import Agents
+
+    rule = next(rule for rule in RULES if rule.name == "us_aqi")
+    baseline = Ledger(work / "baseline.sqlite")
+    assisted = Ledger(work / "openrouter.sqlite")
+    for ledger, client in ((baseline, None), (assisted, wording)):
+        state = Agents(ledger, rules=(rule,), wording=client).run(
+            issue, ingested=True, predict=lambda: forecasts, as_of=issue.cutoff,
+        )
+        if state.status != "completed":
+            raise ValueError("qualification agent run did not complete")
+    (expected_alert,) = (event["record"] for event in baseline.activities("alert"))
+    (alert,) = (event["record"] for event in assisted.activities("alert"))
+    (expected_report,) = (event["record"] for event in baseline.activities("report"))
+    (report,) = (event["record"] for event in assisted.activities("report"))
+    expected_report["text"] = expected_report["text"].replace(
+        f"{expected_alert['title']}:", f"{alert['title']}:", 1
+    )
+    for record in (expected_alert, alert, expected_report, report):
+        record.pop("title")
+    alert_wording, report_wording = alert.pop("wording"), report.pop("wording")
+    expected_alert.pop("wording")
+    expected_report.pop("wording")
+    if alert != expected_alert or report != expected_report:
+        raise ValueError("LLM wording changed deterministic forecast or hazard facts")
+    calls = [event["record"] for event in assisted.activities("llm_call")]
+    if (
+        len(calls) != 2
+        or {call["agent"] for call in calls} != {"alert", "report"}
+        or any(
+            call["status"] != "ok" or call["attempt"] != 1 or call["model"] != OPENROUTER_FREE_MODEL
+            for call in calls
+        )
+        or alert_wording != "llm_selected"
+        or report_wording != "llm_selected"
+    ):
+        raise ValueError("the two bounded OpenRouter wording calls did not both qualify")
+    receipt = {
+        "alert_severity": alert["severity"],
+        "report_forecast_keys": report["expected_keys"],
+        "report_numeric_values": report["values"],
+        "report_highlights": len(report["highlights"]),
+        "wording_calls": len(calls),
+        "zero_cost_verified": True,
+        "deterministic_facts_verified": True,
+    }
+    evidence = [
+        {**call, "phase": call["agent"], "zero_cost_verified": True}
+        for call in sorted(calls, key=lambda call: call["agent"])
+    ]
+    return receipt, evidence
+
+
+def log_wording_calls(records, workflow_run, *, openrouter=False):
+    model = OPENROUTER_FREE_MODEL if openrouter else MODEL
+    provider = "openrouter" if openrouter else "groq"
     if (
         not re.fullmatch(r"[0-9]{1,20}", workflow_run)
         or [row["phase"] for row in records] not in (["alert"], ["alert", "report"])
     ):
         raise ValueError("expected the protected workflow instance and bounded wording evidence")
-    run_id = f"groq-qualification:{workflow_run}"
+    if openrouter and (
+        len(records) != 2
+        or any(
+            row.get("model") != model or row.get("zero_cost_verified") is not True
+            for row in records
+        )
+    ):
+        raise ValueError("expected exact zero-cost OpenRouter agent activity")
+    run_id = f"{provider}-qualification:{workflow_run}"
     rows = [
         {
             "event_id": f"{run_id}:{record['phase']}",
@@ -477,7 +537,7 @@ def log_wording_calls(records, workflow_run):
             "issue_time": READBACK_SLOT,
             "recorded_at": datetime.now(UTC),
             "payload": json.dumps(
-                {"model": MODEL, "capture_sha256": CAPTURE_SHA256, **record},
+                {"model": model, "capture_sha256": CAPTURE_SHA256, **record},
                 sort_keys=True,
             ),
         }
@@ -498,7 +558,8 @@ def main():
     parser.add_argument(
         "operation",
         choices=(
-            "fetch", "prepare", "send", "offline", "access", "completion", "openrouter", "log"
+            "fetch", "prepare", "send", "offline", "access", "completion", "openrouter", "log",
+            "openrouter-agents", "log-openrouter",
         ),
     )
     parser.add_argument("fixture", type=Path, nargs="?")
@@ -532,9 +593,11 @@ def main():
             return int(result["status"] != expected)
         if args.fixture is None:
             raise ValueError("an exact wording fixture or evidence path is required")
-        if args.operation == "log":
+        if args.operation in ("log", "log-openrouter"):
             records = json.loads(args.fixture.read_bytes())
-            result = log_wording_calls(records, os.environ["GITHUB_RUN_ID"])
+            result = log_wording_calls(
+                records, os.environ["GITHUB_RUN_ID"], openrouter=args.operation == "log-openrouter"
+            )
             print(json.dumps(result, sort_keys=True))
             return 0
         slot = timestamp(READBACK_SLOT)
@@ -546,12 +609,22 @@ def main():
             with args.fixture.open("xb") as output:
                 output.write(data)
             return 0
-        if args.operation == "prepare":
+        if args.operation in ("prepare", "openrouter-agents"):
             raw = args.fixture.read_bytes()
             if sha256(raw).hexdigest() != CAPTURE_SHA256 or args.evidence is None:
                 raise ValueError("approved capture and new packet path required")
             with TemporaryDirectory() as work:
                 marker = restore_capture(Path(work), slot, json.loads(raw))
+                if args.operation == "openrouter-agents":
+                    issue, forecasts = capture_forecast(marker)
+                    client = openrouter_wording(owner_confirmed=True, attempts=1)
+                    receipt, logs = qualify_openrouter_agents(
+                        issue, forecasts, Path(work), client
+                    )
+                    with args.evidence.open("x", encoding="utf-8") as output:
+                        json.dump(logs, output)
+                    print(json.dumps(receipt, sort_keys=True))
+                    return 0
                 fixture = capture_fixture(marker)
         else:
             fixture = json.loads(args.fixture.read_bytes())

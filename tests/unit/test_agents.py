@@ -3,10 +3,11 @@ import subprocess
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
 
 import pytest
 
-from atmosiq import agents
+from atmosiq import agents, wording
 from atmosiq.agents import Agents, captured, event_id
 from atmosiq.alerts import AUDIENCES, RULES, assess
 from atmosiq.features import Record
@@ -14,6 +15,7 @@ from atmosiq.forecast import Forecast, Issue, forecast, time_key
 from atmosiq.ingestion.operational import LIVE_SOURCES
 from atmosiq.ledger import Ledger
 from atmosiq.monitoring import Monitor
+from atmosiq.qualification_wording import qualify_openrouter_agents
 from atmosiq.registry import routing
 from atmosiq.targets import HORIZONS, OUTPUTS
 from atmosiq.time import HOUR
@@ -52,6 +54,46 @@ def forecast_rows(values=None):
         for output, model in manifest.routes.items()
         for horizon in HORIZONS
     )
+
+
+@pytest.mark.parametrize("cost", [0, 0.01])
+def test_openrouter_agents_preserve_facts_and_require_free_reply(tmp_path, monkeypatch, cost):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-only")
+    monkeypatch.setenv("OPENROUTER_MODEL", wording.OPENROUTER_FREE_MODEL)
+    request = Mock(
+        return_value=(
+            {
+                "model": wording.OPENROUTER_FREE_MODEL.removesuffix(":free"),
+                "usage": {"cost": cost},
+                "choices": [{"message": {"content": '{"choice": 1}'}}],
+            },
+            200,
+            {},
+        )
+    )
+    monkeypatch.setattr(wording, "request_openrouter", request)
+    issue = issue_at()
+    forecasts = forecast_rows({"us_aqi": 151})
+    client = wording.openrouter_wording(owner_confirmed=True, attempts=1)
+
+    if cost:
+        with pytest.raises(ValueError, match="did not both qualify"):
+            qualify_openrouter_agents(issue, forecasts, tmp_path, client)
+        ledger = Ledger(tmp_path / "openrouter.sqlite")
+        assert ledger.activities("alert")[0]["record"]["wording"] == "deterministic_fallback"
+    else:
+        receipt, calls = qualify_openrouter_agents(issue, forecasts, tmp_path, client)
+        assert receipt["report_forecast_keys"] == 192
+        assert receipt["deterministic_facts_verified"] is True
+        assert receipt["zero_cost_verified"] is True
+        assert [call["agent"] for call in calls] == ["alert", "report"]
+        assert all(call["status"] == "ok" for call in calls)
+    assert request.call_count == 2
+    alert, report = (json.loads(call.args[0])["subject"] for call in request.call_args_list)
+    assert alert["rule"] == "us_aqi"
+    assert alert["severity"] == 2
+    assert report["highlights"]
+    assert all(call.kwargs == {"structured": True} for call in request.call_args_list)
 
 
 def captures(issue, aqi=60.0):
