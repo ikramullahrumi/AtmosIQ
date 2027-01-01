@@ -1,6 +1,7 @@
 """Point-in-time Lahore forecast requests, versioned routing and forecast records."""
 
 import re
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from math import isfinite
@@ -21,6 +22,8 @@ CANDIDATE_OUTPUTS = {
     "lstm": {RAIN, "uv_index"},
     "sarimax": {"wind_speed_10m"},
     "persistence": set(OUTPUTS),
+    "operational_blend": set(OUTPUTS),
+    "operational_pending": set(OUTPUTS),
 }
 SOURCES = {item.name: item for item in (LIVE_AQI, LIVE_WEATHER, AQI, UV, WEATHER)}
 ISSUE_KEYS = frozenset((output, horizon) for output in OUTPUTS for horizon in HORIZONS)
@@ -304,7 +307,11 @@ def forecast(issue, routing, records, predictors, *, provider_fallback=()):
     for output, model in routing.routes.items():
         version = routing.versions[model]
         candidate = predictors.get((model, version))
-        missing = "model_unavailable"
+        missing = (
+            "operational_model_unqualified"
+            if model == "operational_pending"
+            else "model_unavailable"
+        )
         values, refs = {}, ()
         if model != "persistence" and candidate is not None:
             try:
@@ -318,7 +325,8 @@ def forecast(issue, routing, records, predictors, *, provider_fallback=()):
             if model == "persistence":
                 value, sources, reason = inputs.prior(key)
             else:
-                value, sources, reason = bounded_value(output, values.get(horizon)), refs, missing
+                value, reason = bounded_value(output, values.get(horizon)), missing
+                sources = refs.get(horizon, ()) if isinstance(refs, Mapping) else refs
             name, identity, fallback = model, version, None
             status = (
                 "ok" if value is not None else "undefined" if reason == "calm" else "unavailable"

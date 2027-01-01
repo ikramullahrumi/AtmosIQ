@@ -17,6 +17,8 @@ MODEL_METHODS = {
     "random_forest": "trained_model",
     "sarimax": "trained_model",
     "lstm": "trained_model",
+    "operational_blend": "trained_model",
+    "operational_pending": "unavailable",
 }
 UNITS = {
     "us_aqi": "US AQI",
@@ -126,6 +128,8 @@ def validate_provenance(row, mode, cutoff, version):
     method = forecast_method(model, mode)
     if method is None or bool(reason) != (method == "provider_fallback"):
         raise ValueError("contradictory forecast method or fallback provenance")
+    if model == "operational_pending" and status not in {"unavailable", "stale", "failed"}:
+        raise ValueError("an unqualified operational route cannot supply a value")
     model_version = row["model_version"]
     if not IDENTIFIER.fullmatch(model_version) or (
         version == VERSION and model not in PROVIDER_TYPES and not CHECKSUM.fullmatch(model_version)
@@ -133,6 +137,20 @@ def validate_provenance(row, mode, cutoff, version):
         raise ValueError("invalid model version")
     if model in PROVIDER_TYPES and (model == "cams_live") != (row["output"] == "us_aqi"):
         raise ValueError("provider does not support the forecast output")
+    if model == "operational_blend" and status == "ok":
+        kinds = set()
+        for ref in refs:
+            kind, _, evidence = ref.partition(":")
+            if kind == "operational-input":
+                product, _, evidence = evidence.partition(":")
+                if not IDENTIFIER.fullmatch(product):
+                    raise ValueError("invalid operational forecast product")
+            available, _, checksum = evidence.rpartition(":")
+            if kind in kinds or not CHECKSUM.fullmatch(checksum) or timestamp(available) > cutoff:
+                raise ValueError("invalid operational source or availability evidence")
+            kinds.add(kind)
+        if kinds != {"operational-input", "operational-observation"}:
+            raise ValueError("operational forecast requires both causal inputs")
     for ref in refs:
         if not re.fullmatch(r"[A-Za-z0-9_.:-]+", ref):
             raise ValueError("invalid forecast reference")

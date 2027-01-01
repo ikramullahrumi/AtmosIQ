@@ -7,7 +7,7 @@ from test_operational import HOUR_UTC, clock_after, fixture_fetch
 
 from atmosiq import qualified_publication as writer
 from atmosiq.dashboard_data import live_snapshot
-from atmosiq.dashboard_feed import verified_snapshot
+from atmosiq.dashboard_feed import export_verified_store_snapshot, verified_snapshot
 from atmosiq.feature_store import CAPTURES, checked_rows, raw_at_issue
 from atmosiq.ingestion import operational
 from atmosiq.ledger import Ledger
@@ -166,6 +166,38 @@ def test_verified_hour_duplicate_recovery_and_public_readback(tmp_path, collecto
     assert new["keys"] == 192
     assert Ledger(fresh / "ledger.sqlite").load_state(result["run_id"]) is not None
     assert store.features_published == 2
+
+
+def test_completed_issue_exports_exact_public_bytes_and_missing_marker_stops(tmp_path, collector):
+    store = Store()
+    slot = HOUR_UTC
+    pipeline(
+        store,
+        tmp_path / "worker",
+        slot,
+        now=slot + timedelta(minutes=2),
+        collect=collector,
+        fallback=UNITS,
+        daily=True,
+    )
+    exact = store.files[key(slot, "public.json")]
+    output = tmp_path / "published.json"
+    assert (
+        export_verified_store_snapshot(
+            store, slot, output, at=slot + timedelta(minutes=2), previous=exact
+        )
+        == sha256(exact).hexdigest()
+    )
+    assert output.read_bytes() == exact
+    stale = tmp_path / "stale.json"
+    with pytest.raises(ValueError, match="freshness window"):
+        export_verified_store_snapshot(store, slot, stale, at=slot + timedelta(hours=3))
+    assert not stale.exists()
+    del store.files[key(slot, "complete.json")]
+    unusable = tmp_path / "noncompleted.json"
+    with pytest.raises(ValueError, match="missing or oversized"):
+        export_verified_store_snapshot(store, slot, unusable, at=slot + timedelta(minutes=2))
+    assert not unusable.exists()
 
 
 def test_publication_preserves_the_capture_cutoff_below_store_precision(tmp_path, monkeypatch):
