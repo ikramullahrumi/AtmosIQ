@@ -224,6 +224,40 @@ def test_publication_preserves_the_capture_cutoff_below_store_precision(tmp_path
     assert load(public)["issue"]["cutoff"] == result["cutoff"]
 
 
+def test_dashboard_cli_refuses_an_expired_verified_issue(tmp_path, collector, capsys):
+    from atmosiq.dashboard_feed import main
+
+    store, slot = Store(), HOUR_UTC
+    pipeline(
+        store, tmp_path, slot, now=slot + timedelta(minutes=2), collect=collector, fallback=UNITS
+    )
+    handoff, marker, public = (
+        tmp_path / name for name in ("handoff.json", "complete.json", "public.json")
+    )
+    for path in (handoff, marker, public):
+        path.write_bytes(store.files[key(slot, path.name)])
+    exported = tmp_path / "current.json"
+
+    with pytest.raises(SystemExit, match="1"):
+        main(
+            [
+                "--slot",
+                slot.isoformat(),
+                "--handoff",
+                str(handoff),
+                "--completion",
+                str(marker),
+                "--public-readback",
+                str(public),
+                "--output",
+                str(exported),
+            ]
+        )
+
+    assert not exported.exists()
+    assert "Verified dashboard export rejected" in capsys.readouterr().err
+
+
 def test_gap_between_verified_captures_is_not_backdated(tmp_path, collector):
     store = Store()
     first = HOUR_UTC

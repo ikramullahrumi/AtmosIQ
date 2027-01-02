@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -51,6 +52,10 @@ def export_verified_store_snapshot(store, slot, output, *, at, previous=None):
             raise ValueError("required public export evidence is missing or oversized")
         objects.append(data)
     public = verified_snapshot(slot, *objects, previous=previous)
+    return write_current_public_file(output, public, at=at)
+
+
+def write_current_public_file(output, public, *, at):
     cutoff = timestamp(load(public)["issue"]["cutoff"])
     if at.utcoffset() is None or not cutoff <= at < cutoff + 2 * HOUR:
         raise ValueError("verified issue is outside the public freshness window")
@@ -87,7 +92,7 @@ def main(argv=None):
             read_bounded(args.public_readback, LIMIT),
             read_bounded(args.previous_public, LIMIT) if args.previous_public else None,
         )
-        write_public_file(args.output, public)
+        write_current_public_file(args.output, public, at=datetime.now(UTC))
     except (OSError, ValueError, KeyError, TypeError):
         parser.exit(1, "Verified dashboard export rejected.\n")
     print(json.dumps({"state": "verified", "bytes": len(public)}, sort_keys=True))
