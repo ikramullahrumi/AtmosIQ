@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -26,6 +27,7 @@ class Group:
     event_time: str
     columns: dict[str, str]
     nullable: tuple[str, ...]
+    validate: Callable[[dict], None] | None = None
 
 
 def _logout_sdk():
@@ -442,7 +444,10 @@ def checked_rows(group: Group, rows: list[dict], *, store_precision: bool = True
             if not _matches_type(kind, value):
                 raise ValueError(f"{group.name}.{name} requires a non-null {kind}")
             typed[name] = value
-        _validate_domain(group, typed)
+        if group.validate is None:
+            _validate_domain(group, typed)
+        else:
+            group.validate(typed)
         if store_precision:
             for name, kind in group.columns.items():
                 if kind == "timestamp" and typed[name] is not None:
