@@ -1,0 +1,93 @@
+name: Train a Lahore shadow candidate from the Feature Store
+
+on:
+  schedule:
+    - cron: '23 6 * * *'
+  repository_dispatch:
+    types: [atmosiq-shadow-drift]
+  workflow_dispatch:
+    inputs:
+      confirmed:
+        description: Confirm one shadow fit using the pinned Feature Store cohort
+        type: boolean
+        required: true
+        default: false
+      trigger:
+        description: Training trigger
+        type: choice
+        options: [daily, drift, drift-replay]
+        required: true
+      drift_hour:
+        description: UTC hour of the durable drift request (live drift only)
+        type: string
+      drift_sha256:
+        description: Exact digest of the durable drift request (live drift only)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: atmosiq-hosted-lahore
+  cancel-in-progress: false
+
+jobs:
+  train:
+    if: >-
+      github.repository == 'ikramullahrumi/AtmosIQ' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 &&
+      ((github.event_name == 'workflow_dispatch' && inputs.confirmed) ||
+       ((github.event_name == 'schedule' || github.event_name == 'repository_dispatch') &&
+        vars.ATMOSIQ_SHADOW_TRAINING_ENABLED == 'true'))
+    runs-on: ubuntu-latest
+    environment: atmosiq-operations
+    timeout-minutes: 15
+    env:
+      COHORT_SHA: a2118291fd47d87823840014bdf62bfcdb5be2ec5383ff59d8bc5729024035fe
+      HOPSWORKS_HOST: eu-west.cloud.hopsworks.ai
+      HOPSWORKS_PROJECT: atmosiq_pilot
+      TRAIN_TRIGGER: ${{ github.event_name == 'schedule' && 'daily' || github.event_name == 'repository_dispatch' && 'drift' || inputs.trigger }}
+      DRIFT_HOUR: ${{ inputs.drift_hour || github.event.client_payload.drift_hour }}
+      DRIFT_SHA: ${{ inputs.drift_sha256 || github.event.client_payload.drift_sha256 }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Validate trigger and install locked environments
+        run: |
+          set -euo pipefail
+          case "$TRAIN_TRIGGER" in
+            drift)
+              [[ "$DRIFT_HOUR" =~ ^[0-9]{8}T[0-9]{2}Z$ && "$DRIFT_SHA" =~ ^[0-9a-f]{64}$ ]]
+              ;;
+            daily|drift-replay) [[ -z "$DRIFT_HOUR" && -z "$DRIFT_SHA" ]] ;;
+            *) exit 1 ;;
+          esac
+          for env in store forecast; do
+            python -m venv ".$env"
+            ".$env/bin/python" -m pip install --require-hashes -r "requirements/$env-linux.txt"
+            ".$env/bin/python" -m pip install --no-build-isolation --no-deps -e .
+            ".$env/bin/python" -m pip check
+          done
+      - name: Read exact features and targets from Hopsworks
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_SMOKE_API_KEY }}
+        run: |
+          set -euo pipefail
+          .store/bin/python -m atmosiq.historical_store retrieve-shadow "$COHORT_SHA" 11727 "$RUNNER_TEMP/cohort.json"
+          if [[ "$TRAIN_TRIGGER" == drift ]]; then
+            .store/bin/python -m atmosiq.pipeline_store --dataset Resources/atmosiq-pilot \
+              get "$DRIFT_HOUR/shadowdrift.json" "$RUNNER_TEMP/drift.json"
+          fi
+      - name: Fit and evaluate a shadow candidate
+        run: |
+          set -euo pipefail
+          args=(--trigger "$TRAIN_TRIGGER")
+          if [[ "$TRAIN_TRIGGER" == drift ]]; then
+            args+=(--drift-record "$RUNNER_TEMP/drift.json" --drift-sha256 "$DRIFT_SHA")
+          fi
+          .forecast/bin/python -m atmosiq.shadow_training "$RUNNER_TEMP/cohort.json" "$COHORT_SHA" \
+            "$RUNNER_TEMP/shadow" "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
